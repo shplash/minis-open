@@ -18,7 +18,18 @@ defaults:
     shell: bash
 
 jobs:
+  policy-tests:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run standalone policy, persistence and cancellation tests
+        run: |
+          xcrun swift --version
+          ./scripts/test_automatic_codex_compaction.sh
+
   ios-ipa:
+    needs: policy-tests
     runs-on: macos-15
     timeout-minutes: 360
     steps:
@@ -37,9 +48,6 @@ jobs:
           xcodebuild -downloadComponent MetalToolchain
           xcrun --sdk iphoneos metal --version
 
-      - name: Run standalone policy and source-wiring tests
-        run: ./scripts/test_automatic_codex_compaction.sh
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: deps/rclone-mobile/go.mod
@@ -47,7 +55,12 @@ jobs:
 
       - name: Install native dependency build tools
         run: |
-          brew install ninja llvm libarchive pkg-config meson ripgrep
+          brew install ninja llvm lld libarchive pkg-config meson ripgrep
+          LLD_BIN="$(brew --prefix lld)/bin"
+          export PATH="$LLD_BIN:$PATH"
+          echo "$LLD_BIN" >> "$GITHUB_PATH"
+          command -v ld.lld
+          ld.lld --version
           echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           clang --version
           xcrun --sdk iphoneos --find clang

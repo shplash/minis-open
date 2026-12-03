@@ -27,7 +27,11 @@ compaction_source = (root / "src/ios/Agent/Chat/AIChatViewModel+Compaction.swift
 boundary = "let historyBoundary = agentHistory.last { message in" + compaction_source.split("let historyBoundary = agentHistory.last { message in", 1)[1].split("\n        guard let anchor", 1)[0]
 boundary_function = "\nfunc selectedAutomaticBoundary(_ agentHistory: [BoundaryTestMessage]) -> String? {\n" + boundary + "\nreturn historyBoundary?.dbMessageId\n}\n"
 boundary_tests = (root / "scripts/test_automatic_codex_boundary.swift").read_text()
-output.write_text(stop_reason + policy + tests + marker + harness + marker_tests + boundary_function + boundary_tests)
+progress_actor = "actor CompactStreamProgress {" + compaction_source.split("actor CompactStreamProgress {", 1)[1]
+await_block = "        defer { watchdog.cancel() }\n" + compaction_source.split("        defer { watchdog.cancel() }\n", 1)[1].split("\n        guard !responseText", 1)[0]
+await_function = "\nfunc awaitSummaryConsumer(_ consumeTask: Task<String, Error>, watchdog: Task<Void, Never>, progress: CompactStreamProgress) async throws -> String {\nlet logger = MarkerTestLogger()\n" + await_block + "\nreturn responseText\n}\n"
+cancellation_tests = (root / "scripts/test_compact_summary_cancellation.swift").read_text()
+output.write_text(stop_reason + policy + tests + marker + harness + marker_tests + boundary_function + boundary_tests + progress_actor + await_function + cancellation_tests)
 PY
 swift -swift-version 5 "$TMP/main.swift"
 python3 "$ROOT/scripts/test_automatic_codex_compaction_source.py"

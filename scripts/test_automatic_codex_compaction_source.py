@@ -49,6 +49,10 @@ checks = {
     "pending user prompts remain outside an explicit persisted boundary": "historyBoundaryId: boundaryId" in compact and "var firstKeptMessageId: String? = historyBoundaryId" in compact and "$0.role == .assistant && !$0.isCompactedHistory" in compact,
     "manual compact slash command remains wired": 'case "compact":\n            compactAll()' in slash,
     "settings and source are included in the Xcode app target": "AutomaticCodexCompaction.swift in Sources" in pbx,
+    "Stop forwards cancellation to the unstructured summary consumer": "responseText = try await withTaskCancellationHandler {" in compact and "} onCancel: {\n                consumeTask.cancel()\n                watchdog.cancel()" in compact,
+    "summary consumer cancellation is checked before accepting output": "let text = try await consumeTask.value\n                try Task.checkCancellation()\n                return text" in compact,
+    "summary watchdog retires on every exit without losing timeout classification": "defer { watchdog.cancel() }" in compact and compact.index("await progress.recordBreach(breach)") < compact.index("await MainActor.run { consumeTask.cancel() }") and "if let breach = await progress.breachReason()" in compact,
+    "CI provisions the separate ELF linker without replacing Apple clang": "brew install ninja llvm lld libarchive" in workflow and 'echo "$LLD_BIN" >> "$GITHUB_PATH"' in workflow and "ld.lld --version" in workflow,
     "feature branch workflow runs policy tests and packages an IPA": "feature/automatic-codex-compaction" in workflow and "test_automatic_codex_compaction.sh" in workflow and "Minis-unsigned.ipa" in workflow,
 }
 

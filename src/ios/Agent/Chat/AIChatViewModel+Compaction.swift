@@ -2119,12 +2119,20 @@ extension AIChatViewModel {
             }
         }
 
+        defer { watchdog.cancel() }
+
         let responseText: String
         do {
-            responseText = try await consumeTask.value
-            watchdog.cancel()
+            responseText = try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                let text = try await consumeTask.value
+                try Task.checkCancellation()
+                return text
+            } onCancel: {
+                consumeTask.cancel()
+                watchdog.cancel()
+            }
         } catch {
-            watchdog.cancel()
             // A cancellation raised BY the watchdog is a timeout, not a user
             // stop — surface it as such so the caller reports something
             // actionable instead of a silent "cancelled".
