@@ -96,14 +96,14 @@ extension AIChatViewModel {
                 self.autoRetryCountdown = 0
                 chatMessage?.error = nil
 
-                // Re-read current model binding — user may have switched models during countdown
-                if let entry = resolveCurrentEntry() {
+                // An instance switch is real even when both serve the same
+                // model ID. Keep provider and request identity together.
+                if let entry = resolveCurrentEntry(),
+                   entry.id != checkedEntryId || entry.model.id != currentProvider.model.id {
                     let newProvider = await makeAgentProvider(for: entry)
-                    if newProvider.model.id != currentProvider.model.id {
-                        logger.info("🔄 Retry: model changed during countdown \(currentProvider.model.id) → \(newProvider.model.id)")
-                        currentProvider = newProvider
-                        checkedEntryId = entry.id
-                    }
+                    logger.info("🔄 Retry: entry changed during countdown \(checkedEntryId ?? "nil") → \(entry.id)")
+                    currentProvider = newProvider
+                    checkedEntryId = entry.id
                 }
             }
             do {

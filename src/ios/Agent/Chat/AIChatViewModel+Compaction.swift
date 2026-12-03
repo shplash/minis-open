@@ -1046,7 +1046,7 @@ extension AIChatViewModel {
             enabled: enabled,
             threshold: threshold,
             count: count,
-            lastAttemptedCount: AutomaticCodexCompaction.lastAttemptedCount(for: scope, defaults: defaults)
+            lastAttemptedAt: AutomaticCodexCompaction.lastAttemptedAt(for: scope, defaults: defaults)
         ) ? scope : nil
     }
 
@@ -1094,7 +1094,7 @@ extension AIChatViewModel {
             enabled: enabled,
             threshold: threshold,
             count: count,
-            lastAttemptedCount: AutomaticCodexCompaction.lastAttemptedCount(for: scope, defaults: defaults)
+            lastAttemptedAt: AutomaticCodexCompaction.lastAttemptedAt(for: scope, defaults: defaults)
         ), !isCompacting else { return false }
         // A fresh send has already appended its user prompt and an empty
         // assistant bubble. Keep that prompt AFTER the marker; only completed
@@ -1110,19 +1110,25 @@ extension AIChatViewModel {
             }
         }
         guard let anchor, let boundaryId = historyBoundary?.dbMessageId else { return false }
-        AutomaticCodexCompaction.markAttempted(for: scope, count: count, defaults: defaults)
+        AutomaticCodexCompaction.markAttempted(for: scope, defaults: defaults)
         logger.info("[Compact] automatic Codex compaction triggered count=\(count) threshold=\(AutomaticCodexCompaction.clampedThreshold(threshold)) session=\(scope.sessionId.prefix(8)) provider=\(scope.providerInstanceId) model=\(scope.modelId)")
-        let succeeded = await compactBefore(anchor.id, allowDuringProcessing: true, historyBoundaryId: boundaryId)
-        if succeeded {
-            AutomaticCodexCompaction.reset(for: scope, defaults: defaults)
+        let outcome = await compactBefore(anchor.id, allowDuringProcessing: true, historyBoundaryId: boundaryId)
+        if outcome == .cancelled || Task.isCancelled || userDidCancel {
+            AutomaticCodexCompaction.clearAttempt(for: scope, defaults: defaults)
         }
-        return succeeded
+        return outcome == .succeeded
+    }
+
+    enum CompactionOutcome {
+        case succeeded
+        case cancelled
+        case failed
     }
 
     @MainActor
     @discardableResult
     func compactBefore(_ chatMessageId: UUID, includesBoundary: Bool = false,
-                        allowDuringProcessing: Bool = false, historyBoundaryId: String? = nil) async -> Bool {
+                        allowDuringProcessing: Bool = false, historyBoundaryId: String? = nil) async -> CompactionOutcome {
         let store = ProviderConfigStore.shared
         let selectedId = UserDefaults.standard.string(forKey: AutomaticCodexCompaction.modelEntryIdKey) ?? ""
         let configured = selectedId.isEmpty ? nil : store.entry(for: selectedId)
@@ -1139,20 +1145,28 @@ extension AIChatViewModel {
         }
         let compactSessionId = sessionId
         let previousMarkerId = cachedLatestMarker?.id
-        await performCompactBefore(chatMessageId, includesBoundary: includesBoundary,
-                                   allowDuringProcessing: allowDuringProcessing,
-                                   modelOverride: selected, historyBoundaryId: historyBoundaryId)
-        let succeeded = sessionId == compactSessionId && cachedLatestMarker != nil
-            && cachedLatestMarker?.id != previousMarkerId
-        if succeeded, let compactSessionId {
+        do {
+            try await performCompactBefore(chatMessageId, includesBoundary: includesBoundary,
+                                           allowDuringProcessing: allowDuringProcessing,
+                                           modelOverride: selected, historyBoundaryId: historyBoundaryId)
+        } catch is CancellationError {
+            return .cancelled
+        } catch {
+            return .failed
+        }
+        guard sessionId == compactSessionId,
+              cachedLatestMarker != nil, cachedLatestMarker?.id != previousMarkerId else {
+            return .failed
+        }
+        if let compactSessionId {
             AutomaticCodexCompaction.resetSession(compactSessionId)
         }
-        return succeeded
+        return .succeeded
     }
 
     @MainActor
     private func performCompactBefore(_ chatMessageId: UUID, includesBoundary: Bool,
-                                      allowDuringProcessing: Bool, modelOverride: ModelEntry?, historyBoundaryId: String?) async {
+                                      allowDuringProcessing: Bool, modelOverride: ModelEntry?, historyBoundaryId: String?) async throws {
         guard allowDuringProcessing || !isProcessing else {
             logger.info("[Compact] Cannot compact while processing")
             appendSystemInfo("Cannot compact while processing.", icon: "arrow.down.right.and.arrow.up.left")
@@ -1390,7 +1404,7 @@ extension AIChatViewModel {
             logger.info("[Compact] Cancelled by user")
             statusMsg.content = "Compaction cancelled."
             statusMsg.isCompactLoading = false
-            return
+            throw CancellationError()
         } catch {
             // [T-compact-segment-retry-any-error] Reaching here means the
             // segment retry is EXHAUSTED, not that the first attempt failed:
@@ -1495,7 +1509,13 @@ extension AIChatViewModel {
             version: 2
         )
         logger.info("[Compact] Persisting v2 marker: id=\(marker.id.prefix(8)) lcmId=\(lastCompactedMessageId.prefix(8)) lcmHistoryIdx=\(lcmHistoryIdx ?? -1)/agentHistory.count=\(self.agentHistory.count) historyCount=\(historyCount) includesBoundary=\(includesBoundary)")
-        await ChatStore.shared.insertCompactMarker(marker)
+        guard self.sessionId == sessionId else { return }
+        guard await ChatStore.shared.insertCompactMarker(marker) else {
+            statusMsg.content = "Compaction failed: could not save the summary."
+            statusMsg.isCompactLoading = false
+            return
+        }
+        guard self.sessionId == sessionId else { return }
 
         // Phase B: update cache so effectiveAgentHistory() starts using the new summary immediately.
         self.cachedLatestMarker = marker

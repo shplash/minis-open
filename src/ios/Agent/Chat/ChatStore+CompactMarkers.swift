@@ -24,12 +24,14 @@ extension ChatStore {
     // MARK: - Compact Markers
 
     /// Insert a compact marker after a successful compaction.
-    func insertCompactMarker(_ marker: CompactMarker) {
+    @discardableResult
+    func insertCompactMarker(_ marker: CompactMarker) -> Bool {
         let sql = """
             INSERT INTO compact_markers (id, session_id, summary, first_kept_sort_order, compacted_count, created_at, ui_boundary_sort_order, boundary_message_id, first_kept_message_id, last_compacted_message_id, version)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             sqlite3_bind_text(stmt, 1, (marker.id as NSString).utf8String, -1, nil)
             sqlite3_bind_text(stmt, 2, (marker.sessionId as NSString).utf8String, -1, nil)
@@ -58,10 +60,16 @@ extension ChatStore {
                 sqlite3_bind_null(stmt, 10)
             }
             sqlite3_bind_int64(stmt, 11, Int64(marker.version))
-            sqlite3_step(stmt)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                iCloudLogger.error("[Compact] Marker insertion failed: SQLite code \(sqlite3_errcode(db))")
+                return false
+            }
+        } else {
+            iCloudLogger.error("[Compact] Marker preparation failed: SQLite code \(sqlite3_errcode(db))")
+            return false
         }
-        sqlite3_finalize(stmt)
         markDirty(recordType: "CompactMarker", recordId: marker.id)
+        return true
     }
 
     /// Rewrite an existing compact marker in place (same id). Used by Phase 2.5

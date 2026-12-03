@@ -9,6 +9,11 @@ messages = (root / "src/ios/Agent/Chat/ChatStoreModels.swift").read_text()
 slash = (root / "src/ios/Agent/Chat/AIChatViewModel+SlashCommands.swift").read_text()
 pbx = (root / "src/ios/Minis.xcodeproj/project.pbxproj").read_text()
 workflow = (root / ".github/workflows/automatic-codex-compaction-ipa.yml").read_text()
+markers = (root / "src/ios/Agent/Chat/ChatStore+CompactMarkers.swift").read_text()
+fallback = (root / "src/ios/Agent/Chat/AIChatViewModel+Fallback.swift").read_text()
+background = (root / "src/ios/Agent/Chat/AIChatViewModel+BackgroundTask.swift").read_text()
+compact_wrapper = compact.split("func compactBefore(", 1)[1].split("private func performCompactBefore", 1)[0]
+marker_insert = markers.split("func insertCompactMarker", 1)[1].split("    /// Rewrite", 1)[0]
 
 checks = {
     "response counters scope session, provider instance, and model": all(
@@ -25,8 +30,14 @@ checks = {
     "one accepted logical loop result is counted after retries": loop.count("recordAutomaticCodexResponse(") == 1 and loop.index("let streamResult: StreamResult") < loop.index("recordAutomaticCodexResponse("),
     "local preset tool streams are marked synthetic": "let usedSyntheticToolStream = presetToolStream != nil" in loop,
     "due compaction uses the existing safe boundary and bubble rotation": loop.index("if pendingModelSwitch") < loop.index("await runAutomaticCodexCompaction(for: scope)") < loop.index("let fresh = ChatMessage(role: .assistant") < loop.index("let stream: AsyncThrowingStream"),
-    "automatic attempt is persisted before compaction": compact.index("markAttempted(for: scope") < compact.index("let succeeded = await compactBefore(anchor.id, allowDuringProcessing: true, historyBoundaryId: boundaryId)"),
-    "automatic count resets only when compaction succeeds": "if succeeded {\n            AutomaticCodexCompaction.reset(for: scope" in compact,
+    "automatic attempt is persisted before compaction": compact.index("markAttempted(for: scope") < compact.index("let outcome = await compactBefore(anchor.id, allowDuringProcessing: true, historyBoundaryId: boundaryId)"),
+    "automatic count resets only when compaction succeeds": compact_wrapper.index("guard sessionId == compactSessionId") < compact_wrapper.index("AutomaticCodexCompaction.resetSession(compactSessionId)") and "cachedLatestMarker?.id != previousMarkerId" in compact_wrapper,
+    "failed compaction retains a time-based due state": "static let retryCooldown: TimeInterval = 60" in policy and "now - lastAttemptedAt >= retryCooldown" in policy and "retryIntervalAfterFailure" not in policy,
+    "cancellation clears the automatic attempt without clearing counts": "if outcome == .cancelled || Task.isCancelled || userDidCancel {\n            AutomaticCodexCompaction.clearAttempt(for: scope" in compact and "throw CancellationError()" in compact,
+    "retry switches on provider-entry identity even with the same model": "entry.id != checkedEntryId || entry.model.id != currentProvider.model.id" in fallback and fallback.index("currentProvider = newProvider") < fallback.index("onRequestStart?(checkedEntryId)"),
+    "clearing history resets only that session's automatic state": "if let sessionId {\n            AutomaticCodexCompaction.resetSession(sessionId)" in background,
+    "marker persistence reports SQLite failures before sync success": "-> Bool" in marker_insert and marker_insert.index("guard sqlite3_step(stmt) == SQLITE_DONE") < marker_insert.index('markDirty(recordType: "CompactMarker"') and "defer { sqlite3_finalize(stmt) }" in marker_insert,
+    "failed marker storage cannot update the cached marker": compact.index("guard await ChatStore.shared.insertCompactMarker(marker) else {") < compact.index("self.cachedLatestMarker = marker") and "Compaction failed: could not save the summary." in compact,
     "selected model reaches the existing splitting summary path": all(
         token in compact for token in ("modelOverride: selected", "modelOverride: modelOverride", "generateCompactSummaryOnce(")
     ),

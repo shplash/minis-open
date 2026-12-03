@@ -39,7 +39,7 @@ enum AutomaticCodexCompaction {
     static let defaultThreshold = 80
     static let minimumThreshold = 10
     static let maximumThreshold = 95
-    static let retryIntervalAfterFailure = 10
+    static let retryCooldown: TimeInterval = 60
 
     static func clampedThreshold(_ value: Int) -> Int {
         min(max(value, minimumThreshold), maximumThreshold)
@@ -70,19 +70,24 @@ enum AutomaticCodexCompaction {
         return next
     }
 
-    static func lastAttemptedCount(for scope: AutomaticCodexCompactionScope, defaults: UserDefaults = .standard) -> Int? {
+    static func lastAttemptedAt(for scope: AutomaticCodexCompactionScope, defaults: UserDefaults = .standard) -> TimeInterval? {
         let key = attemptKey(for: scope)
         guard defaults.object(forKey: key) != nil else { return nil }
-        return defaults.integer(forKey: key)
+        return defaults.double(forKey: key)
     }
 
-    static func markAttempted(for scope: AutomaticCodexCompactionScope, count: Int, defaults: UserDefaults = .standard) {
-        defaults.set(max(0, count), forKey: attemptKey(for: scope))
+    static func markAttempted(for scope: AutomaticCodexCompactionScope, now: TimeInterval = Date().timeIntervalSince1970, defaults: UserDefaults = .standard) {
+        defaults.set(now, forKey: attemptKey(for: scope))
     }
 
-    static func shouldAttempt(enabled: Bool, threshold: Int, count: Int, lastAttemptedCount: Int?) -> Bool {
-        enabled && count >= clampedThreshold(threshold) && count > (lastAttemptedCount ?? 0)
-            && (lastAttemptedCount == nil || count - (lastAttemptedCount ?? 0) >= retryIntervalAfterFailure)
+    static func clearAttempt(for scope: AutomaticCodexCompactionScope, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: attemptKey(for: scope))
+    }
+
+    static func shouldAttempt(enabled: Bool, threshold: Int, count: Int, lastAttemptedAt: TimeInterval?, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        guard enabled, count >= clampedThreshold(threshold) else { return false }
+        guard let lastAttemptedAt else { return true }
+        return now < lastAttemptedAt || now - lastAttemptedAt >= retryCooldown
     }
 
     static func reset(for scope: AutomaticCodexCompactionScope, defaults: UserDefaults = .standard) {

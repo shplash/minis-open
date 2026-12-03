@@ -894,6 +894,7 @@ extension AIChatViewModel {
         toolLoopDetector.reset()
 
         if let sessionId {
+            AutomaticCodexCompaction.resetSession(sessionId)
             Task { await ISHExecutionCoordinator.shared.sessionDidTerminate(sessionId: sessionId) }
             BrowserTabPool.deletePersistedData(for: sessionId)
             BrowserUseOffloadBridge.releasePool(forSession: sessionId)
