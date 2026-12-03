@@ -46,7 +46,7 @@ with zipfile.ZipFile(rootfs) as archive:
     require(any(name.startswith('alpine-rootfs/data/') for name in names), 'Rootfs data tree is missing')
 
 for binary in binaries:
-    subprocess.run(['xcrun', 'lipo', '-verify_arch', 'arm64', str(binary)], check=True)
+    subprocess.run(['xcrun', 'lipo', str(binary), '-verify_arch', 'arm64'], check=True)
     build = subprocess.check_output(['xcrun', 'vtool', '-show-build', str(binary)], text=True)
     require('platform IOS' in build and 'IOSSIMULATOR' not in build,
             f'Expected iOS device platform: {binary}\n{build}')
