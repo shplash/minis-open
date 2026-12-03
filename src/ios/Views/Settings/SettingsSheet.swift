@@ -114,6 +114,19 @@ struct SettingsSheet: View {
                 }
 
                 Section("Agent Runtime") {
+                    NavigationLink {
+                        AutomaticCodexCompactionSettingsView()
+                    } label: {
+                        Label {
+                            Text("Automatic Compaction")
+                        } icon: {
+                            Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.white)
+                                .frame(width: 21, height: 21)
+                                .background(.orange, in: Circle())
+                        }
+                    }
                     // [T-minimal-mode] Second row, right under Agent Tools: both
                     // pages answer the same question — how much the agent is
                     // allowed to do — and a user who trims the tool list is the
@@ -718,6 +731,75 @@ struct SettingsSheet: View {
 extension View {
     @ViewBuilder func shown(_ visible: Bool) -> some View {
         if visible { self }
+    }
+}
+
+struct AutomaticCodexCompactionSettingsView: View {
+    @AppStorage(AutomaticCodexCompaction.enabledKey) private var enabled = true
+    @AppStorage(AutomaticCodexCompaction.thresholdKey) private var storedThreshold = AutomaticCodexCompaction.defaultThreshold
+    @AppStorage(AutomaticCodexCompaction.modelEntryIdKey) private var modelEntryId = ""
+    @ObservedObject private var providerStore = ProviderConfigStore.shared
+
+    private var availableEntries: [ModelEntry] {
+        providerStore.modelEntries.filter { entry in
+            guard !entry.isHidden,
+                  let instance = providerStore.instance(for: entry.providerInstanceId),
+                  instance.isEnabled, instance.hasAnyCredential else { return false }
+            return entry.model.capabilities.supportedModalities.contains(.textOnly)
+        }
+    }
+
+    private var thresholdBinding: Binding<Double> {
+        Binding(
+            get: { Double(AutomaticCodexCompaction.clampedThreshold(storedThreshold)) },
+            set: { storedThreshold = AutomaticCodexCompaction.clampedThreshold(Int($0.rounded())) }
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Automatic compaction", isOn: $enabled)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Compaction threshold")
+                        Spacer()
+                        Text("\(AutomaticCodexCompaction.clampedThreshold(storedThreshold)) responses")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(value: thresholdBinding, in: 10...95, step: 1)
+                        .accessibilityLabel("Compaction threshold")
+                        .accessibilityValue("\(AutomaticCodexCompaction.clampedThreshold(storedThreshold)) responses")
+                }
+                .disabled(!enabled)
+
+                Picker("Compaction model", selection: $modelEntryId) {
+                    Text("Use conversation model").tag("")
+                    if !modelEntryId.isEmpty && !availableEntries.contains(where: { $0.id == modelEntryId }) {
+                        Text("Selected model unavailable").tag(modelEntryId)
+                    }
+                    ForEach(availableEntries) { entry in
+                        let providerName = providerStore.instance(for: entry.providerInstanceId)?.label ?? entry.model.provider
+                        Text("\(entry.model.displayName) — \(providerName)").tag(entry.id)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                if !modelEntryId.isEmpty && !availableEntries.contains(where: { $0.id == modelEntryId }) {
+                    Text("The selected compaction model is unavailable. The conversation model will be used until it is available again.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Automatic compaction")
+            } footer: {
+                Text("Completed main-agent Responses API and official Codex OAuth responses are counted separately for each conversation, provider instance, and model. Compaction runs before the next request, after any tools finish. The default is 80 responses; failed, refused, incomplete, and auxiliary requests do not count.")
+            }
+        }
+        .navigationTitle("Automatic Compaction")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

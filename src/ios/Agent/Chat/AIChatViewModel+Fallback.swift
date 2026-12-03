@@ -48,7 +48,8 @@ extension AIChatViewModel {
         maxTokens: Int,
         chatMessage: ChatMessage?,
         delays: [Int]? = nil,
-        entryId: String? = nil
+        entryId: String? = nil,
+        onRequestStart: ((String?) -> Void)? = nil
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
         var lastError: Error?
         var currentProvider = initialProvider
@@ -124,6 +125,7 @@ extension AIChatViewModel {
                     logger.error("🔀ROUTE auto-retry: entry=\(checkedEntryId ?? "nil") \(String(describing: hit.problem)) instance=\(hit.identity.instanceId) — not sending")
                     throw LLMError.providerError(message: ProviderAvailabilityRules.message(hit.problem, identity: hit.identity))
                 }
+                onRequestStart?(checkedEntryId)
                 let stream = try await currentProvider.streamAgentMessage(
                     messages: messages,
                     systemPrompt: systemPrompt,
@@ -197,7 +199,8 @@ extension AIChatViewModel {
         lastContextTokens: Int = 0,
         chatMessage: ChatMessage?,
         activeGroupId: inout String?,
-        activeEntryId: inout String?
+        activeEntryId: inout String?,
+        onRequestStart: ((String?) -> Void)? = nil
     ) async throws -> AsyncThrowingStream<AgentStreamEvent, Error> {
         var currentProvider = initialProvider
         var currentSystemPrompt = initialSystemPrompt
@@ -297,6 +300,7 @@ extension AIChatViewModel {
                 if let eid = currentEntryId, let entry = ProviderConfigStore.shared.entry(for: eid) {
                     thinkLvl = min(thinkLvl, entry.effectiveMaxThinkingLevel)
                 }
+                onRequestStart?(currentEntryId)
                 let stream = try await currentProvider.streamAgentMessage(
                     messages: messages,
                     systemPrompt: currentSystemPrompt,
@@ -467,7 +471,8 @@ extension AIChatViewModel {
                         maxTokens: dynamicMaxTokens(provider: currentProvider, model: retryModel, lastContextTokens: lastContextTokens),
                         chatMessage: chatMessage,
                         delays: retryDelaysFor(error: error, hasGroup: hasFallbackTarget),
-                        entryId: currentEntryId
+                        entryId: currentEntryId,
+                        onRequestStart: onRequestStart
                     )
                     // Auto-retry succeeded
                     let prevEntryId = activeEntryId
@@ -557,14 +562,24 @@ extension AIChatViewModel {
         chatMessage: ChatMessage?,
         msgIdx: Int,
         activeGroupId: inout String?,
-        activeEntryId: inout String?
+        activeEntryId: inout String?,
+        onRequestStart: ((String?) -> Void)? = nil
     ) async throws -> StreamResult {
         // Track entries we've gotten empty responses from to avoid infinite loops.
         var emptyResponseEntries: Set<String> = []
+        var contentProvider = provider
+        var contentProviderEntryId = activeEntryId
 
         while true {
+            // The empty-response path advances the entry itself. Rebuild the
+            // provider too, or the request and its attribution name different instances.
+            if contentProviderEntryId != activeEntryId,
+               let eid = activeEntryId, let entry = ProviderConfigStore.shared.entry(for: eid) {
+                contentProvider = await makeAgentProvider(for: entry)
+                contentProviderEntryId = eid
+            }
             let fbStream = try await streamWithGroupFallback(
-                provider: provider,
+                provider: contentProvider,
                 messages: messages,
                 baseSystemPrompt: baseSystemPrompt,
                 systemPrompt: systemPrompt,
@@ -573,7 +588,8 @@ extension AIChatViewModel {
                 lastContextTokens: lastContextTokens,
                 chatMessage: chatMessage,
                 activeGroupId: &activeGroupId,
-                activeEntryId: &activeEntryId
+                activeEntryId: &activeEntryId,
+                onRequestStart: onRequestStart
             )
             let result = try await processStreamEvents(
                 stream: fbStream,

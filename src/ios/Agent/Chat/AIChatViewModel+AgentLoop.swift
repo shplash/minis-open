@@ -713,8 +713,11 @@ extension AIChatViewModel {
             // Collapsing whole iterations waits until a model summary had its
             // chance, unless none is available here. Only when the trimmed
             // request is still over the line does the switch below compact.
-            let inLoopCompactAvailable = contextPolicyAllowsAutoCompact()
-                && compactionsThisLoop < Self.maxInLoopCompactions && !lastInLoopCompactionMadeNoProgress
+            let automaticResponseScope = automaticCodexCompactionScopeIfDue(entryId: activeEntryId)
+            let responseCountCompactAvailable = automaticResponseScope != nil
+                && compactionsThisLoop < Self.maxInLoopCompactions
+            let inLoopCompactAvailable = responseCountCompactAvailable || (contextPolicyAllowsAutoCompact()
+                && compactionsThisLoop < Self.maxInLoopCompactions && !lastInLoopCompactionMadeNoProgress)
             replanTrim(site: "in-loop", allowCollapse: !inLoopCompactAvailable)
             var inLoopVerdict = checkContextBeforeSend(site: "in-loop")
             // [T-ctx-trim-escalate] The ladder without collapse has little left
@@ -725,6 +728,7 @@ extension AIChatViewModel {
                 inLoopVerdict = .needsCompact
             }
             lastTrimPlanEscalates = false
+            if responseCountCompactAvailable { inLoopVerdict = .needsCompact }
             if !inLoopCompactAvailable, trimmedOverHard() {
                 // Over the hard line by the calibrated size AND the raw
                 // estimate: no ratio can be blamed, nothing is left to try.
@@ -743,13 +747,13 @@ extension AIChatViewModel {
                 // whole budget re-compacting when the SIZE it judged by was the
                 // thing that was wrong. Only real progress earns another pass.
                 if compactionsThisLoop < Self.maxInLoopCompactions,
-                   !lastInLoopCompactionMadeNoProgress,
+                   (!lastInLoopCompactionMadeNoProgress || responseCountCompactAvailable),
                    let anchorId = compactAnchorId {
                     // [T-ctx-trim-collapse-first] Collapse first when a summary
                     // could not pay for its model call (one long user turn is
                     // itself the slice a compaction keeps); compact only if
                     // that is not enough.
-                    if summaryWouldFreeLittle(measured: measureOutboundContextTokens()) {
+                    if !responseCountCompactAvailable, summaryWouldFreeLittle(measured: measureOutboundContextTokens()) {
                         trimReplanPending = true
                         replanTrim(site: "collapse-first", allowCollapse: true)
                         if checkContextBeforeSend(site: "collapse-first") == .ok {
@@ -761,7 +765,11 @@ extension AIChatViewModel {
                     let sizeBefore = measureOutboundContextTokens()
                     logger.info("[Context] In-loop near capacity — auto-compacting (\(compactionsThisLoop)/\(Self.maxInLoopCompactions)) turnCount=\(turnCount) measured=\(sizeBefore)")
                     let markerBefore = cachedLatestMarker?.id
-                    await compactBefore(anchorId, allowDuringProcessing: true)
+                    if let scope = automaticResponseScope, responseCountCompactAvailable {
+                        _ = await runAutomaticCodexCompaction(for: scope)
+                    } else {
+                        await compactBefore(anchorId, allowDuringProcessing: true)
+                    }
                     // [T-ctx-trim-ladder] Bring what the summary kept down to
                     // the target; with no summary (the compaction failed)
                     // collapse is the only thing left, so it is allowed too.
@@ -1025,8 +1033,14 @@ extension AIChatViewModel {
             // tool call instead of a model request; everything downstream
             // (card, tool_use commit, execution, tool_result) is the normal
             // path, and the next iteration is the only model request.
+            var automaticCodexRequestSnapshot: AutomaticCodexCompactionRequest?
+            let recordRequestStart: (String?) -> Void = { entryId in
+                automaticCodexRequestSnapshot = self.automaticCodexRequest(entryId: entryId)
+            }
             let stream: AsyncThrowingStream<AgentStreamEvent, Error>
-            if let preset = takePresetToolStream(tools: tools) {
+            let presetToolStream = takePresetToolStream(tools: tools)
+            let usedSyntheticToolStream = presetToolStream != nil
+            if let preset = presetToolStream {
                 stream = preset
             } else {
                 stream = try await streamWithGroupFallback(
@@ -1039,7 +1053,8 @@ extension AIChatViewModel {
                     lastContextTokens: dispatchInputTokens,
                     chatMessage: messages[msgIdx],
                     activeGroupId: &activeGroupId,
-                    activeEntryId: &activeEntryId
+                    activeEntryId: &activeEntryId,
+                    onRequestStart: recordRequestStart
                 )
                 // [T-queued-callback-reminder] Dispatched: these jobs have
                 // now been mentioned once and are not listed again.
@@ -1295,7 +1310,8 @@ extension AIChatViewModel {
                             lastContextTokens: dispatchInputTokens,
                             chatMessage: messages[msgIdx],
                             activeGroupId: &activeGroupId,
-                            activeEntryId: &activeEntryId
+                            activeEntryId: &activeEntryId,
+                            onRequestStart: recordRequestStart
                         )
                         await applyFallbackSwitch()
                     } else {
@@ -1306,7 +1322,8 @@ extension AIChatViewModel {
                             tools: tools,
                             maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
                             chatMessage: messages[msgIdx],
-                            entryId: activeEntryId
+                            entryId: activeEntryId,
+                            onRequestStart: recordRequestStart
                         )
                     }
                     let reminderResult = try await processStreamEvents(
@@ -1408,7 +1425,8 @@ extension AIChatViewModel {
                         chatMessage: messages[msgIdx],
                         msgIdx: msgIdx,
                         activeGroupId: &activeGroupId,
-                        activeEntryId: &activeEntryId
+                        activeEntryId: &activeEntryId,
+                        onRequestStart: recordRequestStart
                     )
                     await applyFallbackSwitch()
                 } else {
@@ -1427,7 +1445,8 @@ extension AIChatViewModel {
                             tools: tools,
                             maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: dispatchInputTokens),
                             chatMessage: messages[msgIdx],
-                            entryId: activeEntryId
+                            entryId: activeEntryId,
+                            onRequestStart: recordRequestStart
                         )
                         let retryResult = try await processStreamEvents(
                             stream: retryStream,
@@ -1489,7 +1508,8 @@ extension AIChatViewModel {
                             chatMessage: messages[msgIdx],
                             msgIdx: msgIdx,
                             activeGroupId: &activeGroupId,
-                            activeEntryId: &activeEntryId
+                            activeEntryId: &activeEntryId,
+                            onRequestStart: recordRequestStart
                         )
                         await applyFallbackSwitch()
                     }
@@ -1513,6 +1533,11 @@ extension AIChatViewModel {
             }
             let toolEntries = streamResult.toolEntries
             let stopReason = streamResult.stopReason
+            recordAutomaticCodexResponse(
+                request: automaticCodexRequestSnapshot,
+                result: streamResult,
+                synthetic: usedSyntheticToolStream
+            )
             turnUsage = streamResult.turnUsage
             noteToolFoldRequestEnded(messageId: runMsgId, startBlockIds: foldRequestStartBlockIds)
             logger.info("📐 Context after API: latestContextTokens=\(turnUsage.latestContextTokens) (in:\(turnUsage.inputTokens) cache_read:\(turnUsage.cacheReadTokens) cache_create:\(turnUsage.cacheCreationTokens))")

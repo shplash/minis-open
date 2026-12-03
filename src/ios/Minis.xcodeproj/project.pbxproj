@@ -517,6 +517,7 @@
 		E5VMA0007 /* AIChatViewModel+ToolDefinitions.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5VMA0017 /* AIChatViewModel+ToolDefinitions.swift */; };
 		E5VMA0008 /* AIChatViewModel+ToolPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5VMA0018 /* AIChatViewModel+ToolPreflight.swift */; };
 		E5VMB0001 /* AIChatViewModel+Compaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5VMB0011 /* AIChatViewModel+Compaction.swift */; };
+		ACMP00000000000000000001 /* AutomaticCodexCompaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACMP00000000000000000002 /* AutomaticCodexCompaction.swift */; };
 		E5VMB0002 /* AIChatViewModel+Fallback.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5VMB0012 /* AIChatViewModel+Fallback.swift */; };
 		E5VMB0003 /* AIChatViewModel+Misc.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5VMB0013 /* AIChatViewModel+Misc.swift */; };
 		E5VMB0004 /* AIChatViewModel+RequestBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5VMB0014 /* AIChatViewModel+RequestBudget.swift */; };
@@ -1477,6 +1478,7 @@
 		E5VMA0017 /* AIChatViewModel+ToolDefinitions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+ToolDefinitions.swift"; sourceTree = "<group>"; };
 		E5VMA0018 /* AIChatViewModel+ToolPreflight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+ToolPreflight.swift"; sourceTree = "<group>"; };
 		E5VMB0011 /* AIChatViewModel+Compaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+Compaction.swift"; sourceTree = "<group>"; };
+		ACMP00000000000000000002 /* AutomaticCodexCompaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutomaticCodexCompaction.swift; sourceTree = "<group>"; };
 		E5VMB0012 /* AIChatViewModel+Fallback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+Fallback.swift"; sourceTree = "<group>"; };
 		E5VMB0013 /* AIChatViewModel+Misc.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+Misc.swift"; sourceTree = "<group>"; };
 		E5VMB0014 /* AIChatViewModel+RequestBudget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AIChatViewModel+RequestBudget.swift"; sourceTree = "<group>"; };
@@ -2606,6 +2608,7 @@
 				EF08A43E8045BF444E5F2DF1 /* UserAskCore.swift */,
 				E5VMA0018 /* AIChatViewModel+ToolPreflight.swift */,
 				E5VMB0011 /* AIChatViewModel+Compaction.swift */,
+				ACMP00000000000000000002 /* AutomaticCodexCompaction.swift */,
 				E5VMSPL001R /* AIChatViewModel+Lifecycle.swift */,
 				E5VMSPL002R /* AIChatViewModel+ContextUsage.swift */,
 				E5VMSPL003R /* AIChatViewModel+StreamingUI.swift */,
@@ -3485,6 +3488,7 @@
 				87764AE3691086C907B97519 /* UserAskCore.swift in Sources */,
 				E5VMA0008 /* AIChatViewModel+ToolPreflight.swift in Sources */,
 				E5VMB0001 /* AIChatViewModel+Compaction.swift in Sources */,
+				ACMP00000000000000000001 /* AutomaticCodexCompaction.swift in Sources */,
 				E5VMSPL001B /* AIChatViewModel+Lifecycle.swift in Sources */,
 				E5VMSPL002B /* AIChatViewModel+ContextUsage.swift in Sources */,
 				E5VMSPL003B /* AIChatViewModel+StreamingUI.swift in Sources */,

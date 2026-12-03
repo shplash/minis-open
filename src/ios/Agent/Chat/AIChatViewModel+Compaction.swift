@@ -1022,17 +1022,137 @@ extension AIChatViewModel {
         }
     }
 
+    func automaticCodexCompactionScopeIfDue(entryId: String?) -> AutomaticCodexCompactionScope? {
+        guard helperConfig == nil, let sessionId, !sessionId.isEmpty,
+              let entry = ProviderConfigStore.shared.entry(for: entryId ?? ""),
+              let instance = ProviderConfigStore.shared.instance(for: entry.providerInstanceId),
+              AutomaticCodexCompaction.isCodexResponseProvider(
+                providerType: instance.providerType.rawValue,
+                credentialType: instance.credentialType.rawValue,
+                customBaseURL: instance.customBaseURL
+              ) else { return nil }
+        let scope = AutomaticCodexCompactionScope(
+            sessionId: sessionId,
+            providerInstanceId: entry.providerInstanceId,
+            modelId: entry.model.id
+        )
+        let defaults = UserDefaults.standard
+        let enabled = defaults.object(forKey: AutomaticCodexCompaction.enabledKey) == nil
+            ? true : defaults.bool(forKey: AutomaticCodexCompaction.enabledKey)
+        let threshold = defaults.object(forKey: AutomaticCodexCompaction.thresholdKey) as? Int
+            ?? AutomaticCodexCompaction.defaultThreshold
+        let count = AutomaticCodexCompaction.count(for: scope, defaults: defaults)
+        return AutomaticCodexCompaction.shouldAttempt(
+            enabled: enabled,
+            threshold: threshold,
+            count: count,
+            lastAttemptedCount: AutomaticCodexCompaction.lastAttemptedCount(for: scope, defaults: defaults)
+        ) ? scope : nil
+    }
+
+    /// Captured immediately before opening each physical request. Never look
+    /// up the session's mutable selection after streaming to attribute a turn.
+    func automaticCodexRequest(entryId: String?) -> AutomaticCodexCompactionRequest? {
+        guard helperConfig == nil, let sessionId, !sessionId.isEmpty,
+              let entry = ProviderConfigStore.shared.entry(for: entryId ?? ""),
+              let instance = ProviderConfigStore.shared.instance(for: entry.providerInstanceId) else { return nil }
+        return AutomaticCodexCompactionRequest(
+            scope: AutomaticCodexCompactionScope(sessionId: sessionId,
+                providerInstanceId: entry.providerInstanceId, modelId: entry.model.id),
+            providerType: instance.providerType.rawValue,
+            credentialType: instance.credentialType.rawValue,
+            customBaseURL: instance.customBaseURL
+        )
+    }
+
+    func recordAutomaticCodexResponse(request: AutomaticCodexCompactionRequest?, result: StreamResult, synthetic: Bool) {
+        guard let request, sessionId == request.scope.sessionId,
+              !Task.isCancelled, !userDidCancel,
+              AutomaticCodexCompaction.shouldCountResponse(
+                providerType: request.providerType,
+                credentialType: request.credentialType,
+                customBaseURL: request.customBaseURL,
+                stopReason: result.stopReason,
+                hasContent: !result.assistantText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !result.toolEntries.isEmpty,
+                interrupted: result.isStreamInterrupted,
+                synthetic: synthetic,
+                purpose: .mainAgent
+              ) else { return }
+        AutomaticCodexCompaction.recordResponse(for: request.scope)
+    }
+
     @MainActor
-    /// - allowDuringProcessing: normally compaction is a user-initiated action
-    ///   that must not run mid-turn (the `!isProcessing` guard). The agent loop's
-    ///   in-loop auto-compact [T-chat-auto-compact-inloop] passes true: it runs
-    ///   WHILE processing, between iterations, and relies on the same
-    ///   `isCompacting` re-entrancy guard below. compactBefore only reads/rewrites
-    ///   agentHistory + the compact cache, which the loop consumes fresh via
-    ///   effectiveAgentHistory() on its next API call — so no special resume
-    ///   handoff is needed.
+    func runAutomaticCodexCompaction(for scope: AutomaticCodexCompactionScope) async -> Bool {
+        guard sessionId == scope.sessionId else { return false }
+        let defaults = UserDefaults.standard
+        let count = AutomaticCodexCompaction.count(for: scope, defaults: defaults)
+        let enabled = defaults.object(forKey: AutomaticCodexCompaction.enabledKey) == nil
+            ? true : defaults.bool(forKey: AutomaticCodexCompaction.enabledKey)
+        let threshold = defaults.object(forKey: AutomaticCodexCompaction.thresholdKey) as? Int
+            ?? AutomaticCodexCompaction.defaultThreshold
+        guard AutomaticCodexCompaction.shouldAttempt(
+            enabled: enabled,
+            threshold: threshold,
+            count: count,
+            lastAttemptedCount: AutomaticCodexCompaction.lastAttemptedCount(for: scope, defaults: defaults)
+        ), !isCompacting else { return false }
+        // A fresh send has already appended its user prompt and an empty
+        // assistant bubble. Keep that prompt AFTER the marker; only completed
+        // assistant responses and their paired, persisted tool results belong
+        // to this automatic summary.
+        let anchor = messages.last {
+            $0.role == .assistant && !$0.isCompactedHistory && !$0.isQueued
+                && (!$0.blocks.isEmpty || !$0.content.isEmpty)
+        }
+        let historyBoundary = agentHistory.last { message in
+            return message.role == .assistant || message.parts.contains {
+                if case .toolResult = $0 { return true }; return false
+            }
+        }
+        guard let anchor, let boundaryId = historyBoundary?.dbMessageId else { return false }
+        AutomaticCodexCompaction.markAttempted(for: scope, count: count, defaults: defaults)
+        logger.info("[Compact] automatic Codex compaction triggered count=\(count) threshold=\(AutomaticCodexCompaction.clampedThreshold(threshold)) session=\(scope.sessionId.prefix(8)) provider=\(scope.providerInstanceId) model=\(scope.modelId)")
+        let succeeded = await compactBefore(anchor.id, allowDuringProcessing: true, historyBoundaryId: boundaryId)
+        if succeeded {
+            AutomaticCodexCompaction.reset(for: scope, defaults: defaults)
+        }
+        return succeeded
+    }
+
+    @MainActor
+    @discardableResult
     func compactBefore(_ chatMessageId: UUID, includesBoundary: Bool = false,
-                        allowDuringProcessing: Bool = false) async {
+                        allowDuringProcessing: Bool = false, historyBoundaryId: String? = nil) async -> Bool {
+        let store = ProviderConfigStore.shared
+        let selectedId = UserDefaults.standard.string(forKey: AutomaticCodexCompaction.modelEntryIdKey) ?? ""
+        let configured = selectedId.isEmpty ? nil : store.entry(for: selectedId)
+        let selected = configured.flatMap { entry -> ModelEntry? in
+            guard !entry.isHidden,
+                  let instance = store.instance(for: entry.providerInstanceId),
+                  instance.isEnabled, instance.hasAnyCredential,
+                  entry.model.capabilities.supportedModalities.contains(.textOnly) else { return nil }
+            return entry
+        }
+        let selectedUnavailable = !selectedId.isEmpty && selected == nil
+        if selectedUnavailable {
+            appendSystemInfo("Selected compaction model is unavailable; falling back to the conversation model.", icon: "exclamationmark.triangle")
+        }
+        let compactSessionId = sessionId
+        let previousMarkerId = cachedLatestMarker?.id
+        await performCompactBefore(chatMessageId, includesBoundary: includesBoundary,
+                                   allowDuringProcessing: allowDuringProcessing,
+                                   modelOverride: selected, historyBoundaryId: historyBoundaryId)
+        let succeeded = sessionId == compactSessionId && cachedLatestMarker != nil
+            && cachedLatestMarker?.id != previousMarkerId
+        if succeeded, let compactSessionId {
+            AutomaticCodexCompaction.resetSession(compactSessionId)
+        }
+        return succeeded
+    }
+
+    @MainActor
+    private func performCompactBefore(_ chatMessageId: UUID, includesBoundary: Bool,
+                                      allowDuringProcessing: Bool, modelOverride: ModelEntry?, historyBoundaryId: String?) async {
         guard allowDuringProcessing || !isProcessing else {
             logger.info("[Compact] Cannot compact while processing")
             appendSystemInfo("Cannot compact while processing.", icon: "arrow.down.right.and.arrow.up.left")
@@ -1080,8 +1200,8 @@ extension AIChatViewModel {
         // the marker, but we still need to locate the boundary in agentHistory to
         // size the compacted range.
         let allRaw = await ChatStore.shared.loadMessages(sessionId: sessionId)
-        var firstKeptMessageId: String? = nil
-        if let bso = boundaryUIMsg.sourceSortOrder,
+        var firstKeptMessageId: String? = historyBoundaryId
+        if firstKeptMessageId == nil, let bso = boundaryUIMsg.sourceSortOrder,
            let rawMsg = allRaw.first(where: { $0.sortOrder == bso }) {
             firstKeptMessageId = rawMsg.id
         }
@@ -1262,7 +1382,8 @@ extension AIChatViewModel {
             summary = try await generateCompactSummaryWithSplitting(
                 messages: toCompact,
                 statusMsg: statusMsg,
-                previousSummary: previousSummaryText
+                previousSummary: previousSummaryText,
+                modelOverride: modelOverride
             )
             try Task.checkCancellation()
         } catch is CancellationError {
@@ -1530,7 +1651,8 @@ extension AIChatViewModel {
         messages: [AgentMessage],
         statusMsg: ChatMessage,
         previousSummary: String? = nil,
-        depth: Int = 0
+        depth: Int = 0,
+        modelOverride: ModelEntry? = nil
     ) async throws -> String {
         // [T-paste-single-split] agentHistory carries fully-expanded pasted
         // text (consumed at the draft→message boundary), so the summary input
@@ -1544,7 +1666,7 @@ extension AIChatViewModel {
 
         do {
             try Task.checkCancellation()
-            return try await generateCompactSummary(conversationText: conversationText, statusMsg: statusMsg)
+            return try await generateCompactSummary(conversationText: conversationText, statusMsg: statusMsg, modelOverride: modelOverride)
         } catch let error where Self.isSegmentRetryableError(error) && messages.count >= 2 && depth < 3 {
             // [T-compact-segment-retry-any-error] Split on ANY non-network,
             // non-cancellation failure — not just a recognised "context too
@@ -1578,9 +1700,9 @@ extension AIChatViewModel {
             // first-pass compaction in screenshots and bug reports.
             statusMsg.content = "Retry segments \(firstHalf.count)+\(secondHalf.count)..."
 
-            let summary1 = try await generateCompactSummaryWithSplitting(messages: firstHalf, statusMsg: statusMsg, depth: depth + 1)
+            let summary1 = try await generateCompactSummaryWithSplitting(messages: firstHalf, statusMsg: statusMsg, depth: depth + 1, modelOverride: modelOverride)
             try Task.checkCancellation()
-            let summary2 = try await generateCompactSummaryWithSplitting(messages: secondHalf, statusMsg: statusMsg, depth: depth + 1)
+            let summary2 = try await generateCompactSummaryWithSplitting(messages: secondHalf, statusMsg: statusMsg, depth: depth + 1, modelOverride: modelOverride)
             try Task.checkCancellation()
 
             // Join the partial summaries textually — the caller stores a single
@@ -1738,37 +1860,35 @@ extension AIChatViewModel {
     ///
     /// Each candidate gets its own attempt, so a model that dies first cannot
     /// consume the budget of the ones after it.
-    private func generateCompactSummary(conversationText: String, statusMsg: ChatMessage? = nil) async throws -> String {
-        // Resolve the model entry the same way the chat path does — this falls back to the
-        // default group when the session has no binding (e.g. sessions synced from iCloud on
-        // another device, whose provider binding doesn't travel with the CloudKit record).
-        //
-        // [T-ios-compact-model-fallback] Resolved fresh on every call, and the
-        // resolve cache is keyed on `configRevision` / `authRevision`, so a
-        // model or group the user switches to mid-compact is picked up
-        // immediately rather than served from a stale entry (requirement 3).
-        guard let primary = resolveCurrentEntry() else {
+    private func generateCompactSummary(conversationText: String, statusMsg: ChatMessage? = nil,
+                                        modelOverride: ModelEntry? = nil) async throws -> String {
+        let sessionEntry = resolveCurrentEntry()
+        guard let primary = modelOverride ?? sessionEntry else {
             throw NSError(domain: "Compact", code: -1, userInfo: [NSLocalizedDescriptionKey: "No model available for summarization"])
         }
 
-        let candidates = compactFallbackCandidates(startingAt: primary)
+        let candidates: [ModelEntry]
+        if modelOverride != nil {
+            var ordered = [primary]
+            if let sessionEntry, sessionEntry.id != primary.id {
+                ordered.append(contentsOf: compactFallbackCandidates(startingAt: sessionEntry))
+            }
+            var seen = Set<String>()
+            let usable = ordered.filter { !Self.compactFailedEntryIds.contains($0.id) && seen.insert($0.id).inserted }
+            candidates = usable.isEmpty ? [primary] : usable
+        } else {
+            candidates = compactFallbackCandidates(startingAt: primary)
+        }
         var lastError: Error?
         for (idx, entry) in candidates.enumerated() {
             do {
-                if idx > 0 {
-                    logger.info("[Compact] falling back to candidate \(idx + 1)/\(candidates.count): \(entry.model.id)")
-                    // Requirement 5: the status line names the model actually
-                    // doing the work, so a long compact on a fallback model is
-                    // not mistaken for the primary being slow.
+                if idx > 0 || modelOverride != nil {
+                    logger.info("[Compact] using candidate \(idx + 1)/\(candidates.count): \(entry.model.id)")
                     statusMsg?.content = "Compacting with \(entry.model.displayName)..."
                 }
                 let summary = try await generateCompactSummaryOnce(
                     conversationText: conversationText, entry: entry, statusMsg: statusMsg)
-                if idx > 0 {
-                    // Requirement 2: a fallback that SUCCEEDS becomes the
-                    // session's effective model, exactly as the agent loop does
-                    // — otherwise the next chat turn would go straight back to
-                    // the model we just proved is unusable.
+                if idx > 0, modelOverride == nil {
                     noteEffectiveEntry(entry.id)
                     logger.info("[Compact] fallback succeeded on \(entry.model.id) — adopted as effective entry")
                 }

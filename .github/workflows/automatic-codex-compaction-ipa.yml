@@ -1,0 +1,119 @@
+name: Automatic Codex Compaction IPA
+
+on:
+  push:
+    branches:
+      - feature/automatic-codex-compaction
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: automatic-codex-compaction-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ios-ipa:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Select an installed Xcode with iOS SDK 26.2 or newer
+        run: |
+          DEVELOPER_DIR="$(python3 scripts/select_ios_ci_toolchain.py)"
+          export DEVELOPER_DIR
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun swift --version
+          xcodebuild -downloadComponent MetalToolchain
+          xcrun --sdk iphoneos metal --version
+
+      - name: Run standalone policy and source-wiring tests
+        run: ./scripts/test_automatic_codex_compaction.sh
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: deps/rclone-mobile/go.mod
+          cache: false
+
+      - name: Install native dependency build tools
+        run: |
+          brew install ninja llvm libarchive pkg-config meson ripgrep
+          echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          clang --version
+          xcrun --sdk iphoneos --find clang
+          go version
+
+      - name: Build native iOS dependencies
+        run: |
+          for dependency in build_lame build_ffmpeg build_ish prepare_alpine_rootfs build_rclone_ios; do
+            "./deps/$dependency.sh" 2>&1 | tee "$RUNNER_TEMP/$dependency.log"
+          done
+
+      - name: Prepare build configuration
+        run: |
+          cp src/ios/Configs/ProviderCustomization.xcconfig.example src/ios/Configs/ProviderCustomization.xcconfig
+
+      - name: Resolve Swift package dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies -project src/ios/Minis.xcodeproj -scheme Minis 2>&1 | tee "$RUNNER_TEMP/swift-packages.log"
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project src/ios/Minis.xcodeproj \
+            -scheme Minis \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/MinisDerivedData" \
+            -resultBundlePath "$RUNNER_TEMP/MinisBuild.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build 2>&1 | tee "$RUNNER_TEMP/xcode-build.log"
+
+      - name: Package and verify unsigned IPA for re-signing
+        run: |
+          APP="$RUNNER_TEMP/MinisDerivedData/Build/Products/Debug-iphoneos/Minis.app"
+          python3 scripts/validate_unsigned_ios_app.py "$APP"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          ditto "$APP" "$RUNNER_TEMP/ipa/Payload/Minis.app"
+          (cd "$RUNNER_TEMP/ipa" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/Minis-unsigned.ipa" Payload)
+          /usr/bin/unzip -tq "$GITHUB_WORKSPACE/Minis-unsigned.ipa"
+          shasum -a 256 Minis-unsigned.ipa > Minis-unsigned.ipa.sha256
+          {
+            echo "commit=$GITHUB_SHA"
+            echo "artifact=Unsigned IPA; requires external signing and entitlement-compatible provisioning"
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+          } > ci-build-metadata.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Minis-unsigned-IPA
+          path: |
+            Minis-unsigned.ipa
+            Minis-unsigned.ipa.sha256
+            ci-build-metadata.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minis-build-diagnostics
+          path: |
+            ${{ runner.temp }}/*.log
+            ${{ runner.temp }}/MinisBuild.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
