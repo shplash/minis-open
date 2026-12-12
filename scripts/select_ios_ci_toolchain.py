@@ -23,10 +23,10 @@ for directory in sorted(set(candidates)):
         print(f'Skipping {directory}: unexpected SDK version {sdk!r}', file=sys.stderr)
         continue
     print(f'Installed: {directory} (iOS SDK {sdk})', file=sys.stderr)
-    if version >= (26, 2):
+    if version >= (27, 1):
         compatible.append((version, directory))
 if not compatible:
-    raise SystemExit('No installed Xcode provides iPhoneOS SDK >= 26.2; see candidates above.')
+    raise SystemExit('No installed Xcode provides iPhoneOS SDK >= 27.1; see candidates above.')
 # Prefer the runner's supported default when it already meets our minimum.
 # Do not silently opt into a newer beta SDK just because it sorts highest.
 preferred = next((item for item in compatible if item[1] == Path(default)), None)
