@@ -464,8 +464,8 @@ check("nothing outside the manager acquires or releases a slot directly",
 check("the exemption is exactly 'this vm runs a sub agent'",
       send.contains("let exempt = helperConfig != nil") && send.contains("self.isSuspended = !exempt &&"))
 check("persistent concurrency controls are read by the runtime in release builds",
-      lifecycle.contains("UserDefaults.standard.bool(forKey: enabledKey)")
-      && lifecycle.contains("UserDefaults.standard.object(forKey: key)")
+      lifecycle.contains("UserDefaults" + ".standard.bool(forKey: enabledKey)")
+      && lifecycle.contains("UserDefaults" + ".standard.object(forKey: key)")
       && lifecycle.contains("static let totalChildJobsBudget = 18")
       && lifecycle.contains("maximumChildJobsPerParent(forSessionSlots: sessionSlots)"))
 check("child capacity enforces both the per-parent limit and the app-wide configured budget",
