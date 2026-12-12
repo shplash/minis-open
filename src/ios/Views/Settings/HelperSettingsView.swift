@@ -147,21 +147,21 @@ struct HelperSettingsView: View {
             .opacity(agentsEnabled ? 1 : 0.5)
         }
         .environment(\.editMode, $editMode)
-        .onChange(of: customConcurrencyEnabled) { _, enabled in
+        .onChange(of: customConcurrencyEnabled) { enabled in
             if enabled {
                 AgentConcurrencyPreferences.migrateLegacySubAgentParentChatLimitIfNeeded()
             }
             SessionConcurrencyManager.shared.concurrencySettingsDidChange()
             AgentJobRegistry.shared.drainQueuedDelegations()
         }
-        .onChange(of: parentChatLimit) { _, _ in
+        .onChange(of: parentChatLimit) { _ in
             SessionConcurrencyManager.shared.concurrencySettingsDidChange()
             AgentJobRegistry.shared.drainQueuedDelegations()
         }
-        .onChange(of: subAgentParentChatLimit) { _, _ in
+        .onChange(of: subAgentParentChatLimit) { _ in
             AgentJobRegistry.shared.drainQueuedDelegations()
         }
-        .onChange(of: childJobsPerChat) { _, _ in
+        .onChange(of: childJobsPerChat) { _ in
             AgentJobRegistry.shared.drainQueuedDelegations()
         }
         .navigationTitle(AppLocalized("Sub Agents"))
