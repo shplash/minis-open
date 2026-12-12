@@ -309,33 +309,22 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     #endif
 }
 
-@MainActor func runConcurrencyPreferences() {
-    let defaults = UserDefaults.standard
-    let keys = [
-        AgentConcurrencyPreferences.enabledKey,
-        AgentConcurrencyPreferences.sessionSlotsKey,
-        AgentConcurrencyPreferences.childJobsPerParentKey
-    ]
-    let previous = Dictionary(uniqueKeysWithValues: keys.map { ($0, defaults.object(forKey: $0)) })
+@MainActor func runConcurrencyPreferences() async {
+    let registry = AgentJobRegistry.shared
     defer {
-        for (key, value) in previous {
-            if let value { defaults.set(value, forKey: key) }
-            else { defaults.removeObject(forKey: key) }
-        }
+        LoadTestLimits.sessionSlots = nil
+        LoadTestLimits.childJobs = nil
     }
 
-    defaults.set(true, forKey: AgentConcurrencyPreferences.enabledKey)
-    let registry = AgentJobRegistry.shared
-
     func verifyCapacity(chats: Int, children: Int, expected: Int, label: String) {
-        defaults.set(chats, forKey: AgentConcurrencyPreferences.sessionSlotsKey)
-        defaults.set(children, forKey: AgentConcurrencyPreferences.childJobsPerParentKey)
+        LoadTestLimits.sessionSlots = chats
+        LoadTestLimits.childJobs = children
         registry.jobs.removeAll()
-        for parent in 0..<chats { job("BUDGET-\(parent)", children) }
-        out("\(label).configured", ConcurrencyLimits.sessionSlots == chats
+        for parent in 0..<chats { job("BUDGET-" + String(parent), children) }
+        out(label + ".configured", ConcurrencyLimits.sessionSlots == chats
             && ConcurrencyLimits.childJobsPerParent == children
             && AgentJobRegistry.maxConcurrentChildJobs == expected)
-        out("\(label).globalAdmissionBlocked", !registry.canStartChildJob(parent: "BUDGET-OVERFLOW"))
+        out(label + ".globalAdmissionBlocked", !registry.canStartChildJob(parent: "BUDGET-OVERFLOW"))
     }
 
     out("prefs.maximumForThree", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 3) == 6)
@@ -345,13 +334,51 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     verifyCapacity(chats: 4, children: 4, expected: 16, label: "prefs.fourByFour")
     verifyCapacity(chats: 1, children: 18, expected: 18, label: "prefs.oneByEighteen")
     verifyCapacity(chats: 3, children: 4, expected: 12, label: "prefs.lowerThanMaximum")
-}
 
+    // Raising the parent-chat cap wakes every FIFO waiter that now fits.
+    let manager = SessionConcurrencyManager.shared
+    registry.jobs.removeAll()
+    LoadTestLimits.sessionSlots = 1
+    manager.concurrencySettingsDidChange()
+    let first = try! await manager.acquire(sessionId: "DYNAMIC-0", exempt: false)
+    var second: SessionSlotLease?
+    var third: SessionSlotLease?
+    let secondTask = Task { @MainActor in second = try? await manager.acquire(sessionId: "DYNAMIC-1", exempt: false) }
+    let thirdTask = Task { @MainActor in third = try? await manager.acquire(sessionId: "DYNAMIC-2", exempt: false) }
+    for _ in 0..<30 { await Task.yield() }
+    let bothQueued = manager.isSuspended("DYNAMIC-1") && manager.isSuspended("DYNAMIC-2")
+    LoadTestLimits.sessionSlots = 3
+    manager.concurrencySettingsDidChange()
+    for _ in 0..<50 { await Task.yield() }
+    await secondTask.value
+    await thirdTask.value
+    out("prefs.raiseLimitWakesWaiters", bothQueued && second?.holdsSlot == true
+        && third?.holdsSlot == true && manager.runningSessions.count == 3)
+
+    // Lowering a cap leaves current work alone and waits for it to finish.
+    LoadTestLimits.sessionSlots = 1
+    manager.concurrencySettingsDidChange()
+    var fourth: SessionSlotLease?
+    let fourthTask = Task { @MainActor in fourth = try? await manager.acquire(sessionId: "DYNAMIC-3", exempt: false) }
+    for _ in 0..<30 { await Task.yield() }
+    let fourthQueued = manager.isSuspended("DYNAMIC-3")
+    manager.release(first)
+    for _ in 0..<10 { await Task.yield() }
+    let stillQueuedAfterOne = manager.isSuspended("DYNAMIC-3") && manager.runningSessions.count == 2
+    if let second { manager.release(second) }
+    for _ in 0..<10 { await Task.yield() }
+    let stillQueuedAfterTwo = manager.isSuspended("DYNAMIC-3") && manager.runningSessions.count == 1
+    if let third { manager.release(third) }
+    await fourthTask.value
+    out("prefs.lowerLimitDoesNotCancelRunning", fourthQueued && stillQueuedAfterOne
+        && stillQueuedAfterTwo && fourth?.holdsSlot == true)
+    if let fourth { manager.release(fourth) }
+}
 @main struct Main {
     static func main() async {
         await runSessionSlots()
         await runRegistry()
-        await MainActor.run { runConcurrencyPreferences() }
+        await runConcurrencyPreferences()
         await MainActor.run { runVMCache() }
         out("ship", "\(ConcurrencyLimits.shippingSessionSlots)/\(ConcurrencyLimits.shippingChildJobsPerParent)/\(ConcurrencyLimits.shippingQueuedDelegationsPerParent)/\(ConcurrencyLimits.shippingToolsPerTurn)")
     }
@@ -436,6 +463,11 @@ check("nothing outside the manager acquires or releases a slot directly",
       && lifecycle.contains("    private func releaseSlot(sessionId: String) {"))
 check("the exemption is exactly 'this vm runs a sub agent'",
       send.contains("let exempt = helperConfig != nil") && send.contains("self.isSuspended = !exempt &&"))
+check("persistent concurrency controls are read by the runtime in release builds",
+      lifecycle.contains("UserDefaults.standard.bool(forKey: enabledKey)")
+      && lifecycle.contains("UserDefaults.standard.object(forKey: key)")
+      && lifecycle.contains("static let totalChildJobsBudget = 18")
+      && lifecycle.contains("maximumChildJobsPerParent(forSessionSlots: sessionSlots)"))
 check("child capacity enforces both the per-parent limit and the app-wide configured budget",
       allSwift.contains("static var maxConcurrentChildJobs: Int {")
       && registrySrc.contains("let globalFree = Self.maxConcurrentChildJobs - runningChildJobCount - globalReserved")
