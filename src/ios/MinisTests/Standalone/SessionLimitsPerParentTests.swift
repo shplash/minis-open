@@ -309,10 +309,49 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     #endif
 }
 
+@MainActor func runConcurrencyPreferences() {
+    let defaults = UserDefaults.standard
+    let keys = [
+        AgentConcurrencyPreferences.enabledKey,
+        AgentConcurrencyPreferences.sessionSlotsKey,
+        AgentConcurrencyPreferences.childJobsPerParentKey
+    ]
+    let previous = Dictionary(uniqueKeysWithValues: keys.map { ($0, defaults.object(forKey: $0)) })
+    defer {
+        for (key, value) in previous {
+            if let value { defaults.set(value, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+    }
+
+    defaults.set(true, forKey: AgentConcurrencyPreferences.enabledKey)
+    let registry = AgentJobRegistry.shared
+
+    func verifyCapacity(chats: Int, children: Int, expected: Int, label: String) {
+        defaults.set(chats, forKey: AgentConcurrencyPreferences.sessionSlotsKey)
+        defaults.set(children, forKey: AgentConcurrencyPreferences.childJobsPerParentKey)
+        registry.jobs.removeAll()
+        for parent in 0..<chats { job("BUDGET-\\(parent)", children) }
+        out("\\(label).configured", ConcurrencyLimits.sessionSlots == chats
+            && ConcurrencyLimits.childJobsPerParent == children
+            && AgentJobRegistry.maxConcurrentChildJobs == expected)
+        out("\\(label).globalAdmissionBlocked", !registry.canStartChildJob(parent: "BUDGET-OVERFLOW"))
+    }
+
+    out("prefs.maximumForThree", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 3) == 6)
+    out("prefs.maximumForFour", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 4) == 4)
+    out("prefs.maximumForOne", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 1) == 18)
+    verifyCapacity(chats: 3, children: 6, expected: 18, label: "prefs.threeBySix")
+    verifyCapacity(chats: 4, children: 4, expected: 16, label: "prefs.fourByFour")
+    verifyCapacity(chats: 1, children: 18, expected: 18, label: "prefs.oneByEighteen")
+    verifyCapacity(chats: 3, children: 4, expected: 12, label: "prefs.lowerThanMaximum")
+}
+
 @main struct Main {
     static func main() async {
         await runSessionSlots()
         await runRegistry()
+        await MainActor.run { runConcurrencyPreferences() }
         await MainActor.run { runVMCache() }
         out("ship", "\(ConcurrencyLimits.shippingSessionSlots)/\(ConcurrencyLimits.shippingChildJobsPerParent)/\(ConcurrencyLimits.shippingQueuedDelegationsPerParent)/\(ConcurrencyLimits.shippingToolsPerTurn)")
     }
@@ -397,9 +436,12 @@ check("nothing outside the manager acquires or releases a slot directly",
       && lifecycle.contains("    private func releaseSlot(sessionId: String) {"))
 check("the exemption is exactly 'this vm runs a sub agent'",
       send.contains("let exempt = helperConfig != nil") && send.contains("self.isSuspended = !exempt &&"))
-check("no shipping code still names the old global caps",
-      !allSwift.contains("maxConcurrentChildJobs") && !allSwift.contains("maxQueuedDelegations ")
-      && !allSwift.contains("LoadTestLimits.sessionSlots ?? 5") && !allSwift.contains("Only 3 run at once"))
+check("child capacity enforces both the per-parent limit and the app-wide configured budget",
+      allSwift.contains("static var maxConcurrentChildJobs: Int {")
+      && registrySrc.contains("let globalFree = Self.maxConcurrentChildJobs - runningChildJobCount - globalReserved")
+      && !allSwift.contains("maxQueuedDelegations ")
+      && !allSwift.contains("LoadTestLimits.sessionSlots ?? 5")
+      && !allSwift.contains("Only 3 run at once"))
 check("the registry's per-parent cap is the one-liner the harness mirrors",
       registrySrc.contains("static var maxChildJobsPerParent: Int { ConcurrencyLimits.childJobsPerParent }"))
 let runner = source("Agent/Jobs/HelperRunner.swift")

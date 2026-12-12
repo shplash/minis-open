@@ -135,9 +135,14 @@ struct HelperSettingsView: View {
         .environment(\.editMode, $editMode)
         .onChange(of: customConcurrencyEnabled) { _, _ in
             SessionConcurrencyManager.shared.concurrencySettingsDidChange()
+            AgentJobRegistry.shared.drainQueuedDelegations()
         }
         .onChange(of: parentChatLimit) { _, _ in
             SessionConcurrencyManager.shared.concurrencySettingsDidChange()
+            AgentJobRegistry.shared.drainQueuedDelegations()
+        }
+        .onChange(of: childJobsPerChat) { _, _ in
+            AgentJobRegistry.shared.drainQueuedDelegations()
         }
         .navigationTitle(AppLocalized("Sub Agents"))
         .navigationBarTitleDisplayMode(.inline)

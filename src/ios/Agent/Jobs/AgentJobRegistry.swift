@@ -749,11 +749,23 @@ final class AgentJobRegistry: ObservableObject {
         drainQueuedDelegations()
     }
 
+    /// App-wide child capacity follows the two user-facing controls:
+    /// active parent-chat allowance × per-chat child allowance. This makes
+    /// configurations such as 3 × 6 and 1 × 18 real global limits, even when
+    /// a child's run outlives the parent conversation's own LLM turn.
+    static var maxConcurrentChildJobs: Int {
+        ConcurrencyLimits.sessionSlots * ConcurrencyLimits.childJobsPerParent
+    }
+
     /// Free child slots of `parent`, not counting the reservation `key` holds
     /// (the caller's own, when it is the start that reservation was made for).
+    /// Both the per-parent cap and the app-wide cap must have room.
     func freeChildSlots(parent parentSessionId: String, excludingReservation key: String? = nil) -> Int {
-        let reserved = childStartReservations.filter { $0.value == parentSessionId && $0.key != key }.count
-        return Self.maxChildJobsPerParent - runningChildJobCount(parent: parentSessionId) - reserved
+        let parentReserved = childStartReservations.filter { $0.value == parentSessionId && $0.key != key }.count
+        let globalReserved = childStartReservations.keys.filter { $0 != key }.count
+        let parentFree = Self.maxChildJobsPerParent - runningChildJobCount(parent: parentSessionId) - parentReserved
+        let globalFree = Self.maxConcurrentChildJobs - runningChildJobCount - globalReserved
+        return min(parentFree, globalFree)
     }
 
     func canStartChildJob(parent parentSessionId: String, excludingReservation key: String? = nil) -> Bool {
