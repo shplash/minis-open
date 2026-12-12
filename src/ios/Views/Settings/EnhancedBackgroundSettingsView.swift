@@ -56,7 +56,7 @@ struct EnhancedBackgroundSettingsView: View {
                     // leg the app suspends ~30s after backgrounding and the
                     // Live Activity freezes; the location heartbeat is what
                     // keeps it refreshing.
-                    Text("Show agent task progress on the Lock Screen and in the Dynamic Island. Turning this off also removes the currently displayed Live Activity. Tip: enable Location Tracking below so the Live Activity keeps refreshing while the app stays in the background — without it, updates pause about 30 seconds after you leave the app.")
+                    Text("Show agent task progress on the Lock Screen and in the Dynamic Island. Turning this off also removes the currently displayed Live Activity. Tip: allow Minis to use your location so the Live Activity keeps refreshing while the app stays in the background — without it, updates pause about 30 seconds after you leave the app.")
                 }
             }
 
@@ -121,7 +121,9 @@ struct EnhancedBackgroundSettingsView: View {
                             .foregroundColor(.secondary)
                             .monospacedDigit()
                     }
-                    Slider(value: $keepAlive.speechVolume, in: 0.0...1.0, step: 0.1)
+                    // [T-readaloud-boost] The same value as the read-aloud
+                    // capsule's slider, which goes to 200%.
+                    Slider(value: $keepAlive.speechVolume, in: 0.0...ReadAloudVolume.maxValue, step: 0.1)
                 }
             } header: {
                 Text("Speech")
@@ -268,7 +270,7 @@ struct EnhancedBackgroundSettingsView: View {
         utterance.voice = keepAlive.voiceForLanguage(lang)
         utterance.rate = keepAlive.speechRate
         utterance.pitchMultiplier = keepAlive.speechPitch
-        utterance.volume = keepAlive.speechVolume
+        utterance.volume = ReadAloudVolume.playerVolume(keepAlive.speechVolume)
         // Audio-session intent is declared through AudioSessionCoordinator inside
         // the player (begin on speak, end on didFinish/didCancel), matching the
         // real read-replies path instead of poking AVAudioSession directly.

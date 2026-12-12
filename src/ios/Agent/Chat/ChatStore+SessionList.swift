@@ -13,7 +13,6 @@
 import Foundation
 import SQLite3
 import SwiftAnthropic
-import UIKit
 import os.log
 
 private let iCloudLogger = AppLogger(category: "iCloud")
@@ -647,7 +646,7 @@ extension ChatStore {
             return s.count > n ? String(s.prefix(n)) + "…" : s
         }
 
-        if let title = str("tool_title") {
+        if let title = str("tool_title") ?? str("title") {
             return cap(title)
         }
         // [T-preview-tool-title] The same title the chat shows for this tool
