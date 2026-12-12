@@ -689,22 +689,23 @@ enum DebugMethodRegistry {
         ),
         MethodSpec(
             name: "debug.loadtest.getLimits",
-            description: "[T-loadtest-limits] DEBUG only. Effective concurrency limits (sessions / childJobs / queuedDelegations / tools), what each counts (scope: childJobs and queuedDelegations are PER PARENT conversation; sub agent runs take no session slot), the shipping values and which are overridden.",
+            description: "[T-loadtest-limits] DEBUG only. Effective concurrency limits (sessions / subAgentParentChats / childJobs / queuedDelegations / tools), what each counts, the shipping values and which are overridden.",
             params: [],
-            returns: "{sessions, childJobs, queuedDelegations, tools, scope, shipping, overridden}",
+            returns: "{sessions, subAgentParentChats, childJobs, queuedDelegations, tools, scope, shipping, overridden}",
             example: [:]
         ),
         MethodSpec(
             name: "debug.loadtest.setLimits",
-            description: "[T-loadtest-limits] DEBUG only, for the on-device load test. Override any subset of the hard concurrency limits; 0 restores the shipping value (6 sessions / 3 sub agents per parent / 10 queued per parent / 10 tools). In memory only - a relaunch restores the defaults. Raising the session limit does not wake already-suspended sessions; they start as slots free up.",
+            description: "[T-loadtest-limits] DEBUG only, for the on-device load test. Override any subset of the hard concurrency limits; 0 restores the shipping values (6 main chats / 6 subagent parent chats / 3 sub agents per parent / 10 queued per parent / 10 tools). In memory only - a relaunch restores the defaults. Raising the session limit does not wake already-suspended sessions; they start as slots free up.",
             params: [
-                ParamSpec(name: "sessions", type: "int", required: false, default: nil, description: "ConcurrencyLimits.sessionSlots - agent loops of conversations at once (sub agents exempt)"),
+                ParamSpec(name: "sessions", type: "int", required: false, default: nil, description: "ConcurrencyLimits.sessionSlots - main-agent loops of conversations at once (sub agents exempt)"),
+                ParamSpec(name: "subAgentParentChats", type: "int", required: false, default: nil, description: "ConcurrencyLimits.subAgentParentChats - distinct parent chats allowed to have active sub agents (alias: parentChatsWithSubAgents)"),
                 ParamSpec(name: "childJobs", type: "int", required: false, default: nil, description: "ConcurrencyLimits.childJobsPerParent - sub agents running at once PER PARENT (alias: childJobsPerParent)"),
                 ParamSpec(name: "queuedDelegations", type: "int", required: false, default: nil, description: "ConcurrencyLimits.queuedDelegationsPerParent - queued delegations PER PARENT (alias: queuedDelegationsPerParent)"),
                 ParamSpec(name: "tools", type: "int", required: false, default: nil, description: "AIChatViewModel.maxConcurrentTools"),
             ],
             returns: "getLimits",
-            example: ["sessions": 10, "childJobs": 10]
+            example: ["sessions": 10, "subAgentParentChats": 3, "childJobs": 6]
         ),
         MethodSpec(
             name: "debug.loadtest.sample",

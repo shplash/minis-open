@@ -413,23 +413,22 @@ final class KeepScreenAwakeController {
 /// Every concurrency cap of the iOS agent runtime, in one place.
 
 ///
-///   - `sessionSlots` (6): agent loops of conversations running at once,
-///     across the app, counted per session (SessionConcurrencyManager). A sub
-///     agent run - a delegate_task child or a scheduled child-of-current - does
-///     NOT take one: a parent waiting on its own sub agents already holds one,
-///     and routing the children through the same pool could leave every parent
-///     waiting behind its own children.
+///   - `sessionSlots` (6): main-agent loops of conversations running at once,
+///     across the app, counted per session (SessionConcurrencyManager). Child
+///     agent runs are exempt so a parent can await its own children.
+///   - `subAgentParentChats` (6): distinct parent conversations allowed to
+///     have active subagents at once. This is independent of `sessionSlots`
+///     because child runs may outlive their parent's current model turn.
 ///   - `childJobsPerParent` (3): sub agents running at once PER PARENT
-///     conversation (AgentJobRegistry). Each parent has its own 3; parents do
-///     not compete for them.
+///     conversation (AgentJobRegistry), also bounded by the shared 18-child
+///     budget across the configured number of parent chats.
 ///   - `queuedDelegationsPerParent` (10): delegations waiting for one of those
 ///     slots, per parent. Past it a delegation is refused, and told it was NOT
 ///     queued.
 ///   - `toolsPerTurn` (10): tool calls one turn runs in parallel.
 ///
-/// Worst case these allow: 6 parents x 3 sub agents + the 6 parents = 24 agent
-/// loops at once, with no shell concurrency cap on iOS. Raise any of them with
-/// that in mind.
+/// Shipping worst case: 6 parent chats x 3 subagents = 18 child loops, plus up
+/// to 6 main-agent loops. The main-chat and subagent-parent limits are separate.
 enum ConcurrencyLimits {
     static let shippingSessionSlots = 6
     static let shippingChildJobsPerParent = 3
@@ -440,11 +439,13 @@ enum ConcurrencyLimits {
     // Debug RPC overrides remain highest priority for explicit load tests.
     // Normal settings work in both Debug and Release builds.
     static var sessionSlots: Int { LoadTestLimits.sessionSlots ?? AgentConcurrencyPreferences.sessionSlots }
+    static var subAgentParentChats: Int { LoadTestLimits.subAgentParentChats ?? AgentConcurrencyPreferences.subAgentParentChats }
     static var childJobsPerParent: Int { LoadTestLimits.childJobs ?? AgentConcurrencyPreferences.childJobsPerParent }
     static var queuedDelegationsPerParent: Int { LoadTestLimits.queuedDelegations ?? AgentConcurrencyPreferences.queuedDelegationsPerParent }
     static var toolsPerTurn: Int { LoadTestLimits.toolsPerTurn ?? AgentConcurrencyPreferences.toolsPerTurn }
     #else
     static var sessionSlots: Int { AgentConcurrencyPreferences.sessionSlots }
+    static var subAgentParentChats: Int { AgentConcurrencyPreferences.subAgentParentChats }
     static var childJobsPerParent: Int { AgentConcurrencyPreferences.childJobsPerParent }
     static var queuedDelegationsPerParent: Int { AgentConcurrencyPreferences.queuedDelegationsPerParent }
     static var toolsPerTurn: Int { AgentConcurrencyPreferences.toolsPerTurn }
@@ -456,6 +457,7 @@ enum ConcurrencyLimits {
 enum AgentConcurrencyPreferences {
     static let enabledKey = "agent.concurrency.customLimits.enabled"
     static let sessionSlotsKey = "agent.concurrency.parentChats"
+    static let subAgentParentChatsKey = "agent.concurrency.subAgentParentChats"
     static let childJobsPerParentKey = "agent.concurrency.subAgentsPerChat"
     static let queuedDelegationsPerParentKey = "agent.concurrency.queuedDelegations"
     static let toolsPerTurnKey = "agent.concurrency.toolsPerTurn"
@@ -488,15 +490,44 @@ enum AgentConcurrencyPreferences {
         )
     }
 
-    /// Maximum subagents allowed for each parent at the selected parent-chat cap.
-    static func maximumChildJobsPerParent(forSessionSlots slots: Int) -> Int {
-        let safeSlots = min(max(slots, 1), ConcurrencyLimits.shippingSessionSlots)
-        return max(1, totalChildJobsBudget / safeSlots)
+    /// Maximum subagents allowed for each parent at the selected number of
+    /// distinct chats that may run subagents. This does not change main-chat
+    /// session concurrency.
+    static var subAgentParentChats: Int {
+        guard isEnabled else { return ConcurrencyLimits.shippingSessionSlots }
+        // Before the separate control existed, sessionSlots also determined
+        // the subagent-parent allowance. Preserve that choice until migrated.
+        guard UserDefaults.standard.object(forKey: subAgentParentChatsKey) != nil else {
+            return sessionSlots
+        }
+        return storedInt(
+            forKey: subAgentParentChatsKey,
+            fallback: ConcurrencyLimits.shippingSessionSlots,
+            range: 1...ConcurrencyLimits.shippingSessionSlots
+        )
+    }
+
+    /// Preserve the old combined parent-chat setting when the new independent
+    /// subagent-parent control is first introduced.
+    static func migrateLegacySubAgentParentChatLimitIfNeeded() {
+        guard isEnabled,
+              UserDefaults.standard.object(forKey: subAgentParentChatsKey) == nil,
+              let previous = UserDefaults.standard.object(forKey: sessionSlotsKey) as? Int
+        else { return }
+        UserDefaults.standard.set(
+            min(max(previous, 1), ConcurrencyLimits.shippingSessionSlots),
+            forKey: subAgentParentChatsKey
+        )
+    }
+
+    static func maximumChildJobsPerParent(forParentChatLimit chats: Int) -> Int {
+        let safeChats = min(max(chats, 1), ConcurrencyLimits.shippingSessionSlots)
+        return max(1, totalChildJobsBudget / safeChats)
     }
 
     static var childJobsPerParent: Int {
         guard isEnabled else { return ConcurrencyLimits.shippingChildJobsPerParent }
-        let maximum = maximumChildJobsPerParent(forSessionSlots: sessionSlots)
+        let maximum = maximumChildJobsPerParent(forParentChatLimit: subAgentParentChats)
         return storedInt(
             forKey: childJobsPerParentKey,
             fallback: ConcurrencyLimits.shippingChildJobsPerParent,
@@ -529,8 +560,10 @@ enum AgentConcurrencyPreferences {
 /// value. In memory only: a relaunch restores the defaults. Release builds
 /// compile none of this; their limits are the plain constants.
 enum LoadTestLimits {
-    /// ConcurrencyLimits.sessionSlots (shipping: 6).
+    /// ConcurrencyLimits.sessionSlots (shipping: 6 main-agent loops).
     nonisolated(unsafe) static var sessionSlots: Int?
+    /// ConcurrencyLimits.subAgentParentChats (shipping: 6 distinct parent chats).
+    nonisolated(unsafe) static var subAgentParentChats: Int?
     /// ConcurrencyLimits.childJobsPerParent (shipping: 3 per parent).
     nonisolated(unsafe) static var childJobs: Int?
     /// ConcurrencyLimits.queuedDelegationsPerParent (shipping: 10 per parent).

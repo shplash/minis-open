@@ -754,13 +754,43 @@ final class AgentJobRegistry: ObservableObject {
     /// configurations such as 3 × 6 and 1 × 18 real global limits, even when
     /// a child's run outlives the parent conversation's own LLM turn.
     static var maxConcurrentChildJobs: Int {
-        ConcurrencyLimits.sessionSlots * ConcurrencyLimits.childJobsPerParent
+        ConcurrencyLimits.subAgentParentChats * ConcurrencyLimits.childJobsPerParent
+    }
+
+    /// Parent chats that currently own at least one admitted child run. A child
+    /// can outlive its parent's own model turn, so counting active session-loop
+    /// leases alone is not enough to enforce the configured number of chats
+    /// allowed to use sub agents.
+    ///
+    /// Reservations count before the child job becomes `.running`; this closes
+    /// the async gap between admission and job registration without allowing a
+    /// fourth parent to sneak in while three other chats are starting children.
+    private var activeChildParentSessionIds: Set<String> {
+        var parents = Set(jobs.values.compactMap { job -> String? in
+            guard job.target.isChildOfCurrent, job.state == .running else { return nil }
+            return job.target.parentSessionId
+        })
+        parents.formUnion(childStartReservations.values)
+        return parents
     }
 
     /// Free child slots of `parent`, not counting the reservation `key` holds
-    /// (the caller's own, when it is the start that reservation was made for).
-    /// Both the per-parent cap and the app-wide cap must have room.
+    /// against the per-parent and global child-job counts (the caller's own,
+    /// when it is the start that reservation was made for).
+    ///
+    /// Admission enforces three limits together:
+    /// - the number of distinct parent chats currently running sub agents;
+    /// - the per-chat child-job ceiling;
+    /// - the app-wide child-job ceiling.
+    ///
+    /// A parent already represented by a running child or reservation may fan
+    /// out within its remaining per-chat allowance. A new parent may join only
+    /// while the configured parent-chat allowance has room.
     func freeChildSlots(parent parentSessionId: String, excludingReservation key: String? = nil) -> Int {
+        let activeParents = activeChildParentSessionIds
+        let parentAlreadyActive = activeParents.contains(parentSessionId)
+        guard parentAlreadyActive || activeParents.count < ConcurrencyLimits.subAgentParentChats else { return 0 }
+
         let parentReserved = childStartReservations.filter { $0.value == parentSessionId && $0.key != key }.count
         let globalReserved = childStartReservations.keys.filter { $0 != key }.count
         let parentFree = Self.maxChildJobsPerParent - runningChildJobCount(parent: parentSessionId) - parentReserved

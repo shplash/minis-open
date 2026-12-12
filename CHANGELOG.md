@@ -1,8 +1,50 @@
 # Changelog
 
-All fork commits are listed here, newest first. The base is upstream
-OpenMinis v1.10 (`9cf3a85`), rebased onto upstream v1.12 (`09fc199`),
-then merged with upstream v1.14 (`b4c0661`) and v1.15 (`6eda552`).
+All fork commits are listed here, newest first. The current base is upstream
+OpenMinis v1.16 (`91901db`). Historical ancestry: v1.10 (`9cf3a85`), v1.12
+(`09fc199`), v1.14 (`b4c0661`), and v1.15 (`6eda552`). The fork remains
+**iOS only**.
+
+## [1.16]
+
+Fork version 1.16, tracking upstream OpenMinis v1.16. Still **iOS only**.
+
+### Upstream v1.16
+
+- Synced to upstream commit `91901db` in merge commit `7a24c0a`; the merge
+  base is the upstream v1.16 commit itself, so the fork is no longer behind.
+- Android source remains excluded. The upstream sync preserves the fork's
+  iOS-specific additions and existing custom tooling.
+
+### Fork additions
+
+- **Persistent agent concurrency controls** in Settings → Sub Agents. The
+  custom-limits toggle exposes separate limits for main-agent chat loops and
+  distinct chats allowed to use subagents, plus the per-chat subagent limit,
+  queued delegations per chat, and parallel tools per turn. Turning it off
+  restores shipping defaults: 6 main chats, 6 subagent parent chats, 3
+  subagents per chat, 10 queued delegations, and 10 parallel tools.
+- The per-chat slider is dynamically capped by the 18-child maximum budget
+  using the distinct subagent-parent limit: one allowed parent chat can use up
+  to 18 subagents, three up to 6 each, and four up to 4 each. Users can select
+  lower values. The main-agent session limit is independent. Existing custom
+  configurations migrate their previous parent-chat value into the new
+  subagent-parent setting, preserving the prior fan-out choice.
+- Runtime admission enforces the active parent-chat allowance, per-chat cap,
+  and aggregate child-job cap. In-flight start reservations count before a
+  child is registered as running, preventing concurrent starts from exceeding
+  either the parent-chat or child-job limits.
+- Debug load-test overrides remain available in Debug builds and take
+  precedence over persisted preferences.
+
+### Follow-up hardening
+
+- The active subagent-parent limit now counts distinct chats with running
+  subagents, independently of the main-agent session-loop limit. This matters
+  because a child can outlive its parent's current model turn. Reservations
+  also occupy a parent-chat place while a child is starting.
+- Extended `SessionLimitsPerParentTests.swift` to cover the fourth-chat
+  rejection, existing-parent fan-out, reservation admission, and slot release.
 
 ## [1.15]
 

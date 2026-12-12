@@ -1,7 +1,7 @@
 #!/usr/bin/env swift
-// [T-limits-per-parent] Concurrency caps: 6 session slots, 3 sub agents PER
-// PARENT (outside the session slots), 10 queued delegations per parent, and a
-// view model cache that cannot thrash against them.
+// [T-limits-per-parent] Concurrency caps: 6 main-agent session slots, up to 6
+// distinct parent chats allowed to use subagents, 3 subagents PER PARENT,
+// 10 queued delegations per parent, and a view model cache that cannot thrash.
 //
 //   [1] The shipping code, compiled (Mac Catalyst, so UIKit links) and driven:
 //       - ConcurrencyLimits + LoadTestLimits (BEGIN/END ConcurrencyLimits)
@@ -313,27 +313,59 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     let registry = AgentJobRegistry.shared
     defer {
         LoadTestLimits.sessionSlots = nil
+        LoadTestLimits.subAgentParentChats = nil
         LoadTestLimits.childJobs = nil
     }
 
     func verifyCapacity(chats: Int, children: Int, expected: Int, label: String) {
-        LoadTestLimits.sessionSlots = chats
+        LoadTestLimits.sessionSlots = 6
+        LoadTestLimits.subAgentParentChats = chats
         LoadTestLimits.childJobs = children
         registry.jobs.removeAll()
         for parent in 0..<chats { job("BUDGET-" + String(parent), children) }
-        out(label + ".configured", ConcurrencyLimits.sessionSlots == chats
+        out(label + ".configured", ConcurrencyLimits.sessionSlots == 6
+            && ConcurrencyLimits.subAgentParentChats == chats
             && ConcurrencyLimits.childJobsPerParent == children
             && AgentJobRegistry.maxConcurrentChildJobs == expected)
         out(label + ".globalAdmissionBlocked", !registry.canStartChildJob(parent: "BUDGET-OVERFLOW"))
     }
 
-    out("prefs.maximumForThree", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 3) == 6)
-    out("prefs.maximumForFour", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 4) == 4)
-    out("prefs.maximumForOne", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 1) == 18)
+    out("prefs.maximumForThree", AgentConcurrencyPreferences.maximumChildJobsPerParent(forParentChatLimit: 3) == 6)
+    out("prefs.maximumForFour", AgentConcurrencyPreferences.maximumChildJobsPerParent(forParentChatLimit: 4) == 4)
+    out("prefs.maximumForOne", AgentConcurrencyPreferences.maximumChildJobsPerParent(forParentChatLimit: 1) == 18)
     verifyCapacity(chats: 3, children: 6, expected: 18, label: "prefs.threeBySix")
     verifyCapacity(chats: 4, children: 4, expected: 16, label: "prefs.fourByFour")
     verifyCapacity(chats: 1, children: 18, expected: 18, label: "prefs.oneByEighteen")
     verifyCapacity(chats: 3, children: 4, expected: 12, label: "prefs.lowerThanMaximum")
+    out("prefs.mainSessionLimitIndependent", ConcurrencyLimits.sessionSlots == 6
+        && ConcurrencyLimits.subAgentParentChats == 3)
+    #if DEBUG
+    LoadTestLimits.subAgentParentChats = 2
+    out("prefs.debugParentChatOverride", ConcurrencyLimits.subAgentParentChats == 2)
+    LoadTestLimits.subAgentParentChats = 3
+    #endif
+
+    // The parent-chat cap is distinct from the aggregate child count: a fourth
+    // chat must wait even while the 18-child budget still has free capacity.
+    LoadTestLimits.sessionSlots = 6
+    LoadTestLimits.subAgentParentChats = 3
+    LoadTestLimits.childJobs = 6
+    registry.jobs.removeAll()
+    job("CHAT-A", 1); job("CHAT-B", 1); job("CHAT-C", 1)
+    out("prefs.blocksFourthParentChat", !registry.canStartChildJob(parent: "CHAT-D"))
+    out("prefs.activeParentCanFanOut", registry.canStartChildJob(parent: "CHAT-A"))
+
+    // A reservation consumes a parent-chat place before the child is marked
+    // running, and the same reservation is excluded from its own slot check.
+    registry.jobs.removeAll()
+    LoadTestLimits.subAgentParentChats = 3
+    job("CHAT-A", 1); job("CHAT-B", 1)
+    registry.reserveChildStart(key: "reserve-C", parent: "CHAT-C")
+    out("prefs.reservationCountsAsParent", !registry.canStartChildJob(parent: "CHAT-D")
+        && registry.canStartChildJob(parent: "CHAT-C", excludingReservation: "reserve-C"))
+    registry.releaseChildStart(key: "reserve-C")
+    out("prefs.releasedParentPlaceReopens", registry.canStartChildJob(parent: "CHAT-D"))
+    registry.jobs.removeAll()
 
     // Raising the parent-chat cap wakes every FIFO waiter that now fits.
     let manager = SessionConcurrencyManager.shared
@@ -373,6 +405,27 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     out("prefs.lowerLimitDoesNotCancelRunning", fourthQueued && stillQueuedAfterOne
         && stillQueuedAfterTwo && fourth?.holdsSlot == true)
     if let fourth { manager.release(fourth) }
+
+    // Upgrade users of the original combined parent-chat slider without
+    // silently changing their selected subagent fan-out.
+    LoadTestLimits.sessionSlots = nil
+    LoadTestLimits.subAgentParentChats = nil
+    LoadTestLimits.childJobs = nil
+    let defaults = UserDefaults.standard
+    let oldEnabled = defaults.object(forKey: AgentConcurrencyPreferences.enabledKey)
+    let oldSessions = defaults.object(forKey: AgentConcurrencyPreferences.sessionSlotsKey)
+    let oldSubAgentParents = defaults.object(forKey: AgentConcurrencyPreferences.subAgentParentChatsKey)
+    defaults.set(true, forKey: AgentConcurrencyPreferences.enabledKey)
+    defaults.set(3, forKey: AgentConcurrencyPreferences.sessionSlotsKey)
+    defaults.removeObject(forKey: AgentConcurrencyPreferences.subAgentParentChatsKey)
+    AgentConcurrencyPreferences.migrateLegacySubAgentParentChatLimitIfNeeded()
+    out("prefs.migratesLegacyParentLimit", AgentConcurrencyPreferences.subAgentParentChats == 3)
+    if let oldEnabled { defaults.set(oldEnabled, forKey: AgentConcurrencyPreferences.enabledKey) }
+    else { defaults.removeObject(forKey: AgentConcurrencyPreferences.enabledKey) }
+    if let oldSessions { defaults.set(oldSessions, forKey: AgentConcurrencyPreferences.sessionSlotsKey) }
+    else { defaults.removeObject(forKey: AgentConcurrencyPreferences.sessionSlotsKey) }
+    if let oldSubAgentParents { defaults.set(oldSubAgentParents, forKey: AgentConcurrencyPreferences.subAgentParentChatsKey) }
+    else { defaults.removeObject(forKey: AgentConcurrencyPreferences.subAgentParentChatsKey) }
 }
 @main struct Main {
     static func main() async {
@@ -467,13 +520,28 @@ check("persistent concurrency controls are read by the runtime in release builds
       lifecycle.contains("UserDefaults" + ".standard.bool(forKey: enabledKey)")
       && lifecycle.contains("UserDefaults" + ".standard.object(forKey: key)")
       && lifecycle.contains("static let totalChildJobsBudget = 18")
-      && lifecycle.contains("maximumChildJobsPerParent(forSessionSlots: sessionSlots)"))
+      && lifecycle.contains("subAgentParentChatsKey")
+      && lifecycle.contains("maximumChildJobsPerParent(forParentChatLimit: subAgentParentChats)")
+      && lifecycle.contains("migrateLegacySubAgentParentChatLimitIfNeeded")
+      && lifecycle.contains("static var subAgentParentChats: Int"))
 check("child capacity enforces both the per-parent limit and the app-wide configured budget",
       allSwift.contains("static var maxConcurrentChildJobs: Int {")
       && registrySrc.contains("let globalFree = Self.maxConcurrentChildJobs - runningChildJobCount - globalReserved")
       && !allSwift.contains("maxQueuedDelegations ")
       && !allSwift.contains("LoadTestLimits.sessionSlots ?? 5")
       && !allSwift.contains("Only 3 run at once"))
+check("parent-chat allowance caps distinct active subagent parents and counts in-flight reservations",
+      registrySrc.contains("activeChildParentSessionIds")
+      && registrySrc.contains("activeParents.count < ConcurrencyLimits.subAgentParentChats")
+      && registrySrc.contains("ConcurrencyLimits.subAgentParentChats * ConcurrencyLimits.childJobsPerParent")
+      && r["prefs.blocksFourthParentChat"] == "true"
+      && r["prefs.activeParentCanFanOut"] == "true"
+      && r["prefs.mainSessionLimitIndependent"] == "true"
+      && r["prefs.debugParentChatOverride"] == "true"
+      && r["prefs.reservationCountsAsParent"] == "true"
+      && r["prefs.releasedParentPlaceReopens"] == "true"
+      && r["prefs.threeBySix.configured"] == "true"
+      && r["prefs.migratesLegacyParentLimit"] == "true")
 check("the registry's per-parent cap is the one-liner the harness mirrors",
       registrySrc.contains("static var maxChildJobsPerParent: Int { ConcurrencyLimits.childJobsPerParent }"))
 let runner = source("Agent/Jobs/HelperRunner.swift")
@@ -497,7 +565,9 @@ check("the delegate tool tells the model the cap is per conversation",
       source("Agent/Chat/AIChatViewModel+ToolDefinitions.swift").contains("Only \\(AgentJobRegistry.maxChildJobsPerParent) of this conversation's sub agents run at once"))
 let rpc = source("Debug/DebugJSONRPC.swift")
 check("debug.loadtest.setLimits keeps its keys and accepts the per-parent aliases",
-      rpc.contains("if let v = pick(\"childJobs\") ?? pick(\"childJobsPerParent\") { LoadTestLimits.childJobs = v }")
+      rpc.contains("if let v = pick(\"subAgentParentChats\") ?? pick(\"parentChatsWithSubAgents\") { LoadTestLimits.subAgentParentChats = v }")
+      && rpc.contains("\"subAgentParentChats\": ConcurrencyLimits.subAgentParentChats")
+      && rpc.contains("if let v = pick(\"childJobs\") ?? pick(\"childJobsPerParent\") { LoadTestLimits.childJobs = v }")
       && rpc.contains("if let v = pick(\"queuedDelegations\") ?? pick(\"queuedDelegationsPerParent\") { LoadTestLimits.queuedDelegations = v }"))
 let sheet = source("Views/Chat/HelperSheet.swift")
 check("the transcript sheet pins the child while shown and releases it on disappear",
