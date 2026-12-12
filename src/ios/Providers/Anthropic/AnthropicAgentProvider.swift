@@ -295,6 +295,10 @@ final class AnthropicAgentProvider: AgentProvider {
             }
         }
 
+        // [FEAT-261031-01] Record only: the stream's trace (StreamTrace).
+        // Match the OpenAI provider's TaskLocal recorder capture before the
+        // returned stream is consumed by its child task.
+        let trace = StreamTraceRecorder.current
         trace?.head(status: 200)   // the SDK returns the stream only after a 200 head
         return AsyncThrowingStream { continuation in
             let task = Task {
