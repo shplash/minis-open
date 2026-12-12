@@ -331,11 +331,11 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
         defaults.set(chats, forKey: AgentConcurrencyPreferences.sessionSlotsKey)
         defaults.set(children, forKey: AgentConcurrencyPreferences.childJobsPerParentKey)
         registry.jobs.removeAll()
-        for parent in 0..<chats { job("BUDGET-\\(parent)", children) }
-        out("\\(label).configured", ConcurrencyLimits.sessionSlots == chats
+        for parent in 0..<chats { job("BUDGET-\(parent)", children) }
+        out("\(label).configured", ConcurrencyLimits.sessionSlots == chats
             && ConcurrencyLimits.childJobsPerParent == children
             && AgentJobRegistry.maxConcurrentChildJobs == expected)
-        out("\\(label).globalAdmissionBlocked", !registry.canStartChildJob(parent: "BUDGET-OVERFLOW"))
+        out("\(label).globalAdmissionBlocked", !registry.canStartChildJob(parent: "BUDGET-OVERFLOW"))
     }
 
     out("prefs.maximumForThree", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 3) == 6)

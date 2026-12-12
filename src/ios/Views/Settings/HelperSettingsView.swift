@@ -168,7 +168,7 @@ struct HelperSettingsView: View {
                     HStack {
                         Text(AppLocalized("Parent chats running at once"))
                         Spacer()
-                        Text("\\(parentChatLimit)")
+                        Text("\(parentChatLimit)")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
@@ -183,7 +183,7 @@ struct HelperSettingsView: View {
                     HStack {
                         Text(AppLocalized("Maximum subagents per chat"))
                         Spacer()
-                        Text("\\(effectiveChildrenPerChat) / \\(maxChildrenPerChat)")
+                        Text("\(effectiveChildrenPerChat) / \(maxChildrenPerChat)")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
@@ -198,7 +198,7 @@ struct HelperSettingsView: View {
                     HStack {
                         Text(AppLocalized("Queued delegations per chat"))
                         Spacer()
-                        Text("\\(queuedDelegationsPerChat)")
+                        Text("\(queuedDelegationsPerChat)")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
@@ -210,7 +210,7 @@ struct HelperSettingsView: View {
                     HStack {
                         Text(AppLocalized("Parallel tools per turn"))
                         Spacer()
-                        Text("\\(toolsPerTurn)")
+                        Text("\(toolsPerTurn)")
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
@@ -222,13 +222,13 @@ struct HelperSettingsView: View {
                     HStack {
                         Text(AppLocalized("Potential simultaneous subagents"))
                         Spacer()
-                        Text("\\(parentChatLimit * effectiveChildrenPerChat)")
+                        Text("\(parentChatLimit * effectiveChildrenPerChat)")
                             .monospacedDigit()
                     }
                     HStack {
                         Text(AppLocalized("Potential total agent loops"))
                         Spacer()
-                        Text("\\(parentChatLimit * (effectiveChildrenPerChat + 1))")
+                        Text("\(parentChatLimit * (effectiveChildrenPerChat + 1))")
                             .monospacedDigit()
                     }
                 }

@@ -410,8 +410,8 @@ final class KeepScreenAwakeController {
 // MARK: - Session Concurrency Manager
 
 // BEGIN ConcurrencyLimits
-/// [T-limits-per-parent] Every concurrency cap of the agent runtime, in one
-/// place. The same numbers ship on Android.
+/// Every concurrency cap of the iOS agent runtime, in one place.
+
 ///
 ///   - `sessionSlots` (6): agent loops of conversations running at once,
 ///     across the app, counted per session (SessionConcurrencyManager). A sub

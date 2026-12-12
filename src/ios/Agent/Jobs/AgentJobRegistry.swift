@@ -398,9 +398,9 @@ final class AgentJobRegistry: ObservableObject {
 
     /// [T-limits-per-parent] Cap on child-session jobs (sub agents: delegate_task
     /// runs and scheduled child-of-current fires) running at once, PER PARENT
-    /// conversation (design §4.3; the value lives in `ConcurrencyLimits`). Each
-    /// parent has its own allowance, so one busy conversation can no longer
-    /// make every other conversation's delegations queue.
+    /// conversation (the value lives in `ConcurrencyLimits`). Each parent
+    /// has its own ceiling, and all parents share the configured app-wide child
+    /// budget, so excess work waits without letting one chat monopolise it.
     ///
     /// Child runs do not take `SessionConcurrencyManager` slots - the agent
     /// loop gate exempts any vm with a `helperConfig`
@@ -715,8 +715,8 @@ final class AgentJobRegistry: ObservableObject {
         + AIChatViewModel.helperWrapUpGraceSeconds * TimeInterval(SubAgentBudgetClock.maxExtensions + 1) + 300
 
     // BEGIN PerParentAdmission
-    /// Child jobs running across every parent - diagnostics only; admission
-    /// is per parent.
+    /// Child jobs running across every parent. Admission also enforces the
+    /// combined app-wide budget in addition to each parent's individual cap.
     var runningChildJobCount: Int {
         jobs.values.filter { $0.target.isChildOfCurrent && $0.state == .running }.count
     }
