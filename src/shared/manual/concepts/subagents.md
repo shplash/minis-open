@@ -8,8 +8,14 @@ see_also: config/topics/subagents.md, config/topics/chat.md, cli/minis-scheduled
 A sub agent is a second agent loop the main conversation starts with the `subagent_task` tool. It runs in a hidden child session, at the same time as the main chat, and reports its final answer back.
 
 ## 开关与入口 / Switch and settings
-- Settings → Agent Runtime → Sub Agents (设置 → Agent 运行时 → 子代理任务). The switch at the top is on by default. Off: `subagent_task` and the roster are not sent to the model at all. Same switch: minis-config `chat.tools.subAgents`.
-- If the user says "it never delegates", check this switch first.
+- Settings → Agent Runtime → Sub Agents (设置 → Agent 运行时 → 子代理任务). The Sub Agents switch at the top is on by default. Off: `subagent_task` and the roster are not sent to the model at all. Same switch: minis-config `chat.tools.subAgents`.
+- The same page has a **Custom concurrency limits** toggle. It is off by default; off preserves the shipping limits. When enabled, it exposes sliders for parent chats running at once, maximum subagents per chat, queued delegations per chat, and parallel tools per turn.
+- **Main chats running at once** is the session-loop limit (1–6). It controls how many main-agent conversations can run their own loops at once. The previous combined parent-chat value is migrated to the new subagent-parent limit the first time custom limits are enabled, preserving existing fan-out settings.
+- **Chats allowed to use subagents at once** is a separate limit (1–6). It caps the number of distinct parent chats with active child runs. A child that outlives its parent's current model turn still occupies that chat's subagent place; in-flight start reservations count too.
+- The per-chat subagent slider is dynamically capped by the 18-child aggregate ceiling and the distinct subagent-parent limit: 1 allowed parent chat permits up to 18; 3 permit up to 6 each; 4 permit up to 4 each. Lower values are allowed. The runtime enforces distinct-parent, per-chat and aggregate child-job limits independently of the main-chat session limit.
+- Queued delegations per chat and parallel tools per turn can each be reduced from 10 to 1. Lowering a limit does not stop already-running work; it constrains new starts.
+- Shipping defaults when custom limits are off: 6 parent chats, 3 subagents per chat, 10 queued delegations per chat, and 10 parallel tools per turn.
+- If the user says "it never delegates", check the Sub Agents switch first. If work queues unexpectedly, check both the parent-chat and per-chat concurrency limits.
 
 ## 花名册 / Roster
 - One built-in agent, "General Sub Agent" (通用子代理任务): its name and description are fixed and it cannot be removed; its model, instructions and reasoning can be changed. Its instructions apply to every delegation that names no agent.
@@ -34,7 +40,10 @@ Sub agents do get a reasoning level. Order:
 The result is capped at the model's own maximum; off stays off.
 
 ## 并行、排队与时间 / Parallel limit, queue, time
-- At most 3 sub agents run at once per conversation. More are queued (up to 10 per conversation) and start when a slot frees; past that a delegation is refused. More than 3 delegations in one turn are queued too. Each conversation has its own 3.
+- Shipping default: at most 3 sub agents run per parent conversation, with up to 10 queued delegations per conversation. More than 3 are queued and start when a slot frees; past the queue cap a delegation is refused. Each parent has its own per-chat allowance, subject to the app-wide child-job ceiling.
+- With custom concurrency enabled, the main-agent session limit and the distinct parent chats allowed to use subagents are independently configurable from 1 to 6. The per-chat child cap is at most `floor(18 / subAgentParentChatLimit)`. The scheduler enforces the distinct-parent cap; it is not merely a display estimate or a cap on the total number of main-agent loops. In-flight child-start reservations count toward parent-chat and child-job capacity.
+- Examples at the maximum per-chat setting: 1 × 18, 3 × 6, or 4 × 4. Choosing a lower per-chat value reduces total potential fan-out. The queued-delegation and parallel-tools limits are separately configurable from 1 to 10.
+- When custom limits are disabled, shipping defaults are restored: 6 parent chats, 3 children per chat, 10 queued delegations per chat, 10 parallel tools per turn.
 - Time budget: default 10 minutes, at most 60 (`max_minutes`). About a minute before the end the main model gets an "expiring" callback and may extend (1-30 minutes each time, at most 5 times, still 60 minutes total).
 - When time is up the sub agent gets one turn without tools to write its answer (up to 90 s), then it is stopped and returns status `timeout` with its progress so far. A timed-out run can be continued with `action=resume`.
 - Tool rounds: same cap as the main chat (500).

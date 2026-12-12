@@ -252,6 +252,7 @@ final class DebugJSONRPC: @unchecked Sendable {
             // names for the existing load-test scripts but are now PER PARENT;
             // the `...PerParent` spellings are accepted as aliases.
             if let v = pick("sessions") { LoadTestLimits.sessionSlots = v }
+            if let v = pick("subAgentParentChats") ?? pick("parentChatsWithSubAgents") { LoadTestLimits.subAgentParentChats = v }
             if let v = pick("childJobs") ?? pick("childJobsPerParent") { LoadTestLimits.childJobs = v }
             if let v = pick("queuedDelegations") ?? pick("queuedDelegationsPerParent") { LoadTestLimits.queuedDelegations = v }
             if let v = pick("tools") { LoadTestLimits.toolsPerTurn = v }
@@ -2487,24 +2488,28 @@ final class DebugJSONRPC: @unchecked Sendable {
     static func loadTestLimits() -> [String: Any] {
         [
             "sessions": SessionConcurrencyManager.shared.maxConcurrent,
+            "subAgentParentChats": ConcurrencyLimits.subAgentParentChats,
             "childJobs": AgentJobRegistry.maxChildJobsPerParent,
             "queuedDelegations": AgentJobRegistry.maxQueuedDelegationsPerParent,
             "tools": AIChatViewModel.maxConcurrentTools,
             // [T-limits-per-parent] What each number counts, and the shipping values.
             "scope": [
-                "sessions": "global, per session; sub agent runs are exempt",
+                "sessions": "global main-agent loops; sub agent runs are exempt",
+                "subAgentParentChats": "global distinct parent conversations allowed to run sub agents",
                 "childJobs": "per parent conversation",
                 "queuedDelegations": "per parent conversation",
                 "tools": "per turn",
             ],
             "shipping": [
                 "sessions": ConcurrencyLimits.shippingSessionSlots,
+                "subAgentParentChats": ConcurrencyLimits.shippingSessionSlots,
                 "childJobs": ConcurrencyLimits.shippingChildJobsPerParent,
                 "queuedDelegations": ConcurrencyLimits.shippingQueuedDelegationsPerParent,
                 "tools": ConcurrencyLimits.shippingToolsPerTurn,
             ],
             "overridden": [
                 "sessions": LoadTestLimits.sessionSlots as Any,
+                "subAgentParentChats": LoadTestLimits.subAgentParentChats as Any,
                 "childJobs": LoadTestLimits.childJobs as Any,
                 "queuedDelegations": LoadTestLimits.queuedDelegations as Any,
                 "tools": LoadTestLimits.toolsPerTurn as Any,
