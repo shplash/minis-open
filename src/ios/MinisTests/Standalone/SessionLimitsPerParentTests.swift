@@ -65,6 +65,12 @@ struct AppLogger {
     func error(_ s: @autoclosure () -> String) {}
 }
 let logger = AppLogger(category: "test")
+/// Stub of the Shared/Platform lifecycle shim: the notification names only.
+enum AppLifecycle {
+    static let didEnterBackground = UIApplication.didEnterBackgroundNotification
+    static let willEnterForeground = UIApplication.willEnterForegroundNotification
+    static let didReceiveMemoryWarning = UIApplication.didReceiveMemoryWarningNotification
+}
 
 /// Stub of the chat view model: only what ViewModelCache and the drain touch.
 @MainActor final class AIChatViewModel {
@@ -96,7 +102,7 @@ let logger = AppLogger(category: "test")
 }
 enum SelectableMarkdownView { static func dropAllRenderers() -> Int { 0 } }
 struct InputAttachment { var cacheURL = URL(fileURLWithPath: "/dev/null") }
-struct ChatSession { var isChild = false }
+struct ChatSession { var id = ""; var isChild = false }
 extension Notification.Name { static let sessionDidUpdate = Notification.Name("sessionDidUpdate") }
 actor ChatStore {
     static let shared = ChatStore()
@@ -303,10 +309,76 @@ func out(_ k: String, _ v: Any) { print("R \(k)=\(v)") }
     #endif
 }
 
+@MainActor func runConcurrencyPreferences() async {
+    let registry = AgentJobRegistry.shared
+    defer {
+        LoadTestLimits.sessionSlots = nil
+        LoadTestLimits.childJobs = nil
+    }
+
+    func verifyCapacity(chats: Int, children: Int, expected: Int, label: String) {
+        LoadTestLimits.sessionSlots = chats
+        LoadTestLimits.childJobs = children
+        registry.jobs.removeAll()
+        for parent in 0..<chats { job("BUDGET-" + String(parent), children) }
+        out(label + ".configured", ConcurrencyLimits.sessionSlots == chats
+            && ConcurrencyLimits.childJobsPerParent == children
+            && AgentJobRegistry.maxConcurrentChildJobs == expected)
+        out(label + ".globalAdmissionBlocked", !registry.canStartChildJob(parent: "BUDGET-OVERFLOW"))
+    }
+
+    out("prefs.maximumForThree", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 3) == 6)
+    out("prefs.maximumForFour", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 4) == 4)
+    out("prefs.maximumForOne", AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: 1) == 18)
+    verifyCapacity(chats: 3, children: 6, expected: 18, label: "prefs.threeBySix")
+    verifyCapacity(chats: 4, children: 4, expected: 16, label: "prefs.fourByFour")
+    verifyCapacity(chats: 1, children: 18, expected: 18, label: "prefs.oneByEighteen")
+    verifyCapacity(chats: 3, children: 4, expected: 12, label: "prefs.lowerThanMaximum")
+
+    // Raising the parent-chat cap wakes every FIFO waiter that now fits.
+    let manager = SessionConcurrencyManager.shared
+    registry.jobs.removeAll()
+    LoadTestLimits.sessionSlots = 1
+    manager.concurrencySettingsDidChange()
+    let first = try! await manager.acquire(sessionId: "DYNAMIC-0", exempt: false)
+    var second: SessionSlotLease?
+    var third: SessionSlotLease?
+    let secondTask = Task { @MainActor in second = try? await manager.acquire(sessionId: "DYNAMIC-1", exempt: false) }
+    let thirdTask = Task { @MainActor in third = try? await manager.acquire(sessionId: "DYNAMIC-2", exempt: false) }
+    for _ in 0..<30 { await Task.yield() }
+    let bothQueued = manager.isSuspended("DYNAMIC-1") && manager.isSuspended("DYNAMIC-2")
+    LoadTestLimits.sessionSlots = 3
+    manager.concurrencySettingsDidChange()
+    for _ in 0..<50 { await Task.yield() }
+    await secondTask.value
+    await thirdTask.value
+    out("prefs.raiseLimitWakesWaiters", bothQueued && second?.holdsSlot == true
+        && third?.holdsSlot == true && manager.runningSessions.count == 3)
+
+    // Lowering a cap leaves current work alone and waits for it to finish.
+    LoadTestLimits.sessionSlots = 1
+    manager.concurrencySettingsDidChange()
+    var fourth: SessionSlotLease?
+    let fourthTask = Task { @MainActor in fourth = try? await manager.acquire(sessionId: "DYNAMIC-3", exempt: false) }
+    for _ in 0..<30 { await Task.yield() }
+    let fourthQueued = manager.isSuspended("DYNAMIC-3")
+    manager.release(first)
+    for _ in 0..<10 { await Task.yield() }
+    let stillQueuedAfterOne = manager.isSuspended("DYNAMIC-3") && manager.runningSessions.count == 2
+    if let second { manager.release(second) }
+    for _ in 0..<10 { await Task.yield() }
+    let stillQueuedAfterTwo = manager.isSuspended("DYNAMIC-3") && manager.runningSessions.count == 1
+    if let third { manager.release(third) }
+    await fourthTask.value
+    out("prefs.lowerLimitDoesNotCancelRunning", fourthQueued && stillQueuedAfterOne
+        && stillQueuedAfterTwo && fourth?.holdsSlot == true)
+    if let fourth { manager.release(fourth) }
+}
 @main struct Main {
     static func main() async {
         await runSessionSlots()
         await runRegistry()
+        await runConcurrencyPreferences()
         await MainActor.run { runVMCache() }
         out("ship", "\(ConcurrencyLimits.shippingSessionSlots)/\(ConcurrencyLimits.shippingChildJobsPerParent)/\(ConcurrencyLimits.shippingQueuedDelegationsPerParent)/\(ConcurrencyLimits.shippingToolsPerTurn)")
     }
@@ -391,9 +463,17 @@ check("nothing outside the manager acquires or releases a slot directly",
       && lifecycle.contains("    private func releaseSlot(sessionId: String) {"))
 check("the exemption is exactly 'this vm runs a sub agent'",
       send.contains("let exempt = helperConfig != nil") && send.contains("self.isSuspended = !exempt &&"))
-check("no shipping code still names the old global caps",
-      !allSwift.contains("maxConcurrentChildJobs") && !allSwift.contains("maxQueuedDelegations ")
-      && !allSwift.contains("LoadTestLimits.sessionSlots ?? 5") && !allSwift.contains("Only 3 run at once"))
+check("persistent concurrency controls are read by the runtime in release builds",
+      lifecycle.contains("UserDefaults" + ".standard.bool(forKey: enabledKey)")
+      && lifecycle.contains("UserDefaults" + ".standard.object(forKey: key)")
+      && lifecycle.contains("static let totalChildJobsBudget = 18")
+      && lifecycle.contains("maximumChildJobsPerParent(forSessionSlots: sessionSlots)"))
+check("child capacity enforces both the per-parent limit and the app-wide configured budget",
+      allSwift.contains("static var maxConcurrentChildJobs: Int {")
+      && registrySrc.contains("let globalFree = Self.maxConcurrentChildJobs - runningChildJobCount - globalReserved")
+      && !allSwift.contains("maxQueuedDelegations ")
+      && !allSwift.contains("LoadTestLimits.sessionSlots ?? 5")
+      && !allSwift.contains("Only 3 run at once"))
 check("the registry's per-parent cap is the one-liner the harness mirrors",
       registrySrc.contains("static var maxChildJobsPerParent: Int { ConcurrencyLimits.childJobsPerParent }"))
 let runner = source("Agent/Jobs/HelperRunner.swift")

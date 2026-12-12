@@ -16,22 +16,9 @@ import CryptoKit
 import Foundation
 import ImageIO
 import SQLite3
-import UIKit
 import os.log
 
 extension AIChatViewModel {
-    private var approximateTimeString: String {
-        let now = Date()
-        if now.timeIntervalSince(_cachedTimeDate) > 3600 {
-            let fmt = DateFormatter()
-            fmt.dateFormat = "yyyy-MM-dd HH:00"
-            fmt.timeZone = .current
-            _cachedTimeString = fmt.string(from: now)
-            _cachedTimeDate = now
-        }
-        return _cachedTimeString
-    }
-
     /// [T-ctx-measure-outbound] The send-time capacity check runs before any
     /// agent loop has built this turn's system prompt, and a transcript written
     /// before calibration pairs existed seeds no fixed share. Without one the
@@ -148,7 +135,7 @@ extension AIChatViewModel {
             // Minis has no in-app scheduler (see 'Scheduled tasks'), so the only
             // truthful alternatives are poll-now or tell-the-user-nothing-runs.
             + "Execution discipline for long-running or dispatched work: make tool calls immediately instead of describing intentions, and keep working until the task is complete. "
-            + "Within a turn, `delay` is your wait mechanism — to follow up on something still running, chain delay-then-check calls at a task-appropriate interval until you have the result or hit a sensible retry cap. For a check that should happen AFTER this turn ends, register it by running `minis-scheduled create …` via shell_execute (see the CLI list) — it fires a new turn later, best effort while the app is alive. "
+            + "Within a turn, `delay` is your wait mechanism — to follow up on something still running, chain delay-then-check calls at a task-appropriate interval until you have the result or hit a sensible retry cap. For a check that should happen AFTER this turn ends, register it by running `minis-scheduled create …` via shell_execute (see the CLI list) — it fires a new turn later; the task is saved and restored if the app restarts. "
             + "NEVER end a turn with a promise of future action: 'I'll keep monitoring', 'will sync the result later', and ending right after a single still-running status check with 'let's keep waiting' are all the same violation — once your turn ends, NOTHING runs until the user's next message. "
             + "If polling to completion is genuinely not worth blocking the turn, close honestly instead: either register a `minis-scheduled` follow-up (say so, with its id) or state that you will only learn the outcome when the user next messages; for anything that must fire even if the app is killed, point them to an Apple Shortcuts automation per 'Scheduled tasks' later in this prompt.\n"
             )
@@ -178,18 +165,35 @@ extension AIChatViewModel {
             // not a sub agent). Everything else travels with the tool itself.
             + UserAskPromptText.systemPromptText(exposed: userAskExposed)
             + "\n"
-            + "Current time (approximate): \(approximateTimeString) (\(TimeZone.current.identifier)). "
+            // [FIX-261029-09] No clock here: anything that changes in the
+            // system prompt changes the start of every request and throws
+            // away the cached prefix (GH #503). The time rides on each user
+            // prompt instead (UserMessageTime), stored with it. [FIX-261029-22]
+            // Only when more than restampInterval passed since the last stamp;
+            // the sentence is fixed (the interval is a constant).
+            + "A user message may end with [Current time: YYYY-MM-DD HH:MM ±HH:MM], the time it was sent. "
+            + "It is added only when more than \(Int(UserMessageTime.restampInterval / 60)) minutes have passed since the previous one, "
+            + "so a user message without it was sent at most \(Int(UserMessageTime.restampInterval / 60)) minutes after the latest stamp before it. "
+            + "For the exact time now, run `date`. "
             + "Device languages: \((UserDefaults.standard.object(forKey: "AppleLanguages") as? [String] ?? Locale.preferredLanguages).joined(separator: ", ")).\n\n"
             + Self.promptModule(BuiltinExtension.promptWorkspaceID, minimal: isMinimalMode,
                     "Shared directory /var/minis/ (bidirectional read/write between shell and app):\n"
             + "  /var/minis/attachments/ — Media files (images, audio, video). Display inline with ![desc](minis://attachments/filename).\n"
-            + "  /var/minis/workspace/   — Working files (scripts, data, configs). Link with [name](minis://workspace/filename).\n"
+            + "  /var/minis/workspace/   — This chat's own working files (scripts, data, configs): every chat has its own workspace, so a new chat starts with an empty one and files from other chats are not here. Put files other chats need in /var/minis/shared/. Link with [name](minis://workspace/filename).\n"
             + "  /var/minis/offloads/    — Auto-saved large outputs. Read with file_read.\n"
             + "  /var/minis/browser/     — Browser screenshots and extracts.\n"
             + "  /var/minis/shared/      — Cross-session shared storage for artifacts and documents. Organize by project or topic (e.g. shared/myproject/, shared/datasets/). Do NOT store temporary files here.\n"
-            + "  /var/minis/memory/GLOBAL.md    — Persistent global memory (read-only, user-maintained via Settings).\n"
+            + "  /var/minis/memory/GLOBAL.md    — Persistent global memory (writable: the user edits it in Settings, and you may update it when the user asks).\n"
             + "  /var/minis/memory/YYYY-MM-DD.md — Daily memory log.\n"
-            + "  /var/minis/mounts/<name>/ — User-mounted external folders from iOS Files (e.g. an Obsidian vault, Downloads, another app's iCloud container). Presence and names vary per user. Check this directory first when the task references external/user files. Some mounts may be read-only; write tools will reject writes with a clear error.\n\n"
+            + PlatformPrompt.mountsLine()
+            // [T-netmount-p2] Only when network disks exist; otherwise this is
+            // "" and the prompt is byte-for-byte what it was (design §9).
+            + NetworkMountPrompt.section(NetworkMountStore.shared.snapshot)
+            + "\n"
+            // [DOC-261103-01] The built-in manual, right after the /var/minis
+            // list. Same line, byte for byte, on Android and Windows
+            // (src/shared/prompts/manual-disclosure.txt, ManualContentTests).
+            + "Minis manual: /var/minis/docs/ (read-only). For anything about Minis itself — config, providers, models, image/voice, env vars, mounts, network, scheduled tasks, deeplinks, Minis CLI commands, or an unclear tool error — search it before guessing: rg -il '<keyword>' /var/minis/docs ; errors: rg -F '<text>' /var/minis/docs/errors\n\n"
             + "The minis:// URL scheme:\n"
             + "  minis://attachments/file.png  →  /var/minis/attachments/file.png\n"
             + "  minis://workspace/data.csv    →  /var/minis/workspace/data.csv\n"
@@ -235,6 +239,13 @@ extension AIChatViewModel {
             + "Use Alpine's native packages instead: `apk search py3-<name>` then `apk add py3-numpy py3-pandas py3-matplotlib py3-pillow py3-scipy py3-requests`. "
             + "Only fall back to `pip install` for pure-Python packages not available via apk. "
             + "For matplotlib, always set `matplotlib.use('Agg')` before importing pyplot — there is no display server in iSH.\n"
+            // [T-ios-java-defaults] Java runs since the iSH JVM fixes (8 / 11 /
+            // 17 / 21 verified on vphone 2026-10-15). The env sets
+            // JAVA_TOOL_OPTIONS (ISHShellExecutor / ISHKernel); its stderr line
+            // would otherwise read like an error to the model.
+            + "- Java: install a JDK with `apk add openjdk21-jdk` (openjdk17-jdk / openjdk11-jdk / openjdk8 for older projects). "
+            + "JAVA_TOOL_OPTIONS is preset to `-XX:TieredStopAtLevel=1` (C1 only, much faster under emulation), so every JVM prints `Picked up JAVA_TOOL_OPTIONS: ...` on stderr — that is expected, not an error. "
+            + "Flags on the command line override it (e.g. `-XX:TieredStopAtLevel=4` for a long CPU-heavy run). JDK 8's javac needs the `-d` output directory to exist.\n"
             + "- Background services: each shell_execute runs in an isolated process. "
             + "When starting a background server (e.g. `python3 -m http.server &`), you MUST redirect stdout/stderr to avoid SIGPIPE when the shell exits: "
             + "`python3 -m http.server 8765 > /dev/null 2>&1 &`. "
@@ -261,7 +272,10 @@ extension AIChatViewModel {
             + "- Default: do not narrate routine, low-risk tool calls — just call the tool directly.\n"
             + "- Narrate only when it helps: multi-step work, complex problems, sensitive actions, or when the user explicitly asks.\n"
             + "- Keep narration brief and value-dense; avoid repeating obvious steps.\n"
-            + "- When a tool exists for an action, use it directly instead of explaining what you plan to do or asking the user to confirm.\n"
+            // [T-user-ask-prompt-converge] No "…or ask for confirmation" tail
+            // any more: it contradicted the question tool's confirm rule. When
+            // to ask, and how, is stated once in UserAskPromptText.toolDescription.
+            + "- When a tool exists for an action, use it directly instead of explaining what you plan to do.\n"
             + "- Use reasonable defaults and contextual inference to fill in missing details (e.g. 'tonight' means today, 'remind me' implies creating a reminder immediately). Only ask for clarification when genuinely ambiguous.\n\n"
             + "Tone and style:\n"
             + "- Reply in the language that best matches the user's input. Only switch languages when the user explicitly asks.\n"
@@ -323,7 +337,7 @@ extension AIChatViewModel {
             + "The optional init_command parameter pre-fills (NOT executes) a command; it MUST be fully percent-encoded (spaces → %20, & → %26, | → %7C, etc.). "
             + "Only use this for genuinely interactive sessions — for everything else, use shell_execute. "
             + "Examples: [Open Terminal](minis://open_terminal), [Login to SSH](minis://open_terminal?init_command=ssh%20user%40host).\n\n"
-            + "minis-config: read or change Minis settings programmatically. Run `minis-config --help` to see subcommands and `minis-config topic-help <topic>` for details on a specific area. For array-valued fields (e.g. `models`, `groups`, `envvars`, `defaults.agentLoopEntries`) the `get` subcommand accepts `--filter <keywords>` (whitespace-AND, case-insensitive substring match against each element's JSON) and `--page <N> --page-size <N>` (default 20, max 100) — use these instead of dumping the full list when you only need a subset, and check the response's `pagination` / `agent_hint` fields for the next-page command. Every write triggers a confirmation sheet in-app and is logged to a revertable audit (1000-entry rolling log). After a successful change the response includes a `user_message` field — relay it (or paraphrase) so the user knows how to review or revert via Logs → Config Changes. If the call returns `permission_denied`, the user has disabled minis-config in Settings → Permissions; relay that message and don't retry. You CAN add a provider (`add providers` with providerType + label, optional customBaseURL/appendV1Suffix/imageEndpointMode) and write its API key — set `providers.<id>.apiKey` (or include `apiKey` in the add payload) with either a literal key or a `$$ENV_VAR` reference resolved from the user's environment variables. Secrets are write-only: `get` never echoes an API key, and reading `providers.<id>.apiKey` / `.oauthToken` still returns permission_denied. Do not try to read API keys/OAuth tokens, or to set OAuth tokens (minted by the in-app login), permission levels, or environment-variable values — those stay locked.\n\n"
+            + "minis-config: read or change Minis settings programmatically. Run `minis-config --help` to see subcommands and `minis-config topic-help <topic>` for details on a specific area. For array-valued fields (e.g. `models`, `groups`, `envvars`, `defaults.agentLoopEntries`) the `get` subcommand accepts `--filter <keywords>` (whitespace-AND, case-insensitive substring match against each element's JSON) and `--page <N> --page-size <N>` (default 20, max 100) — use these instead of dumping the full list when you only need a subset, and check the response's `pagination` / `agent_hint` fields for the next-page command. Every write triggers a confirmation sheet in-app and is logged to a revertable audit (1000-entry rolling log). After a successful change the response includes a `user_message` field — relay it (or paraphrase) so the user knows how to review or revert via Logs → Config Changes. If the call returns `permission_denied`, the user has disabled minis-config in Settings → Permissions; relay that message and don't retry. You CAN add a provider (`add providers` with providerType + label, optional customBaseURL/appendV1Suffix/imageEndpointMode) and write its API key — set `providers.<id>.apiKey` (or include `apiKey` in the add payload) with either a literal key or a `$$ENV_VAR` reference resolved from the user's environment variables. Secrets are write-only: `get` never echoes an API key, and reading `providers.<id>.apiKey` / `.oauthToken` still returns permission_denied. Do not try to read API keys/OAuth tokens, or to set OAuth tokens (minted by the in-app login), permission levels, or environment-variable values — those stay locked. Network routing and live Tailscale status live under the `network` topic (`minis-config get network.tailscale.status` returns the state and the tailnet device list).\n\n"
             )
             + Self.promptModule(BuiltinExtension.promptEnvSecretsID, minimal: isMinimalMode,
                     "Environment variables:\n"
@@ -335,7 +349,7 @@ extension AIChatViewModel {
             + "[Set ENV_NAME](minis://settings/environments?create_key=ENV_NAME&create_value=&create_note=Used%20by%20XYZ) — "
             + "the user can tap it to open the Environment Variables page with the key and optional note pre-filled. "
             + "create_note is optional; fill it with a brief description of what the variable is used for (e.g. 'API key for OpenAI', 'Used by XYZ skill'); URL-encode it.\n"
-            + "- Settings deep links: when you tell the user \"go to Settings → X\" or want to point them at a specific setting, prefer a Markdown link `[Label](minis://settings/<path>)` over plain prose. Available paths: providers (list), providers/<instanceId> (one provider), model-groups (incl. Agent Loop), model-groups/<groupId>, usage (token usage), tools (CyberAgent tools: browser + agents switch), skills, memory, storage, shared-folders (Shared Folders: /var/minis/{shared,skills,memory}), mount-external (Mount External Folders), logs, appearance, background, about, permissions, environments[?create_key=K&create_value=V[&create_note=N]], rootfs (also reachable as mirrors). Unknown paths fall back to Settings home, but prefer the exact path so users land where they want. These settings/action links are app deep links — render them as Markdown links in chat"
+            + "- Settings deep links: when you tell the user \"go to Settings → X\" or want to point them at a specific setting, prefer a Markdown link `[Label](minis://settings/<path>)` over plain prose. Available paths: providers (list), providers/<instanceId> (one provider), model-groups (incl. Agent Loop), model-groups/<groupId>, usage (token usage), tools (CyberAgent tools: browser + agents switch), skills, memory, storage, shared-folders (Shared Folders: /var/minis/{shared,skills,memory}), mount-external (Mount External Folders), logs, appearance, background, about, permissions, environments[?create_key=K&create_value=V[&create_note=N]], rootfs (also reachable as mirrors), network (Network Routing: on/off, Diagnose Network, default route, per-feature routes), tailscale, proxy (upstream proxies), dns (Shell Container DNS). Unknown paths fall back to Settings home, but prefer the exact path so users land where they want. These settings/action links are app deep links — render them as Markdown links in chat"
             + (Self.toolEnabled(.browser) ? " (same action-vs-resource rule as the minis:// section above: only /var/minis resource URLs may go to browser_use)" : "")
             + ".\n"
             + "- To check if a variable is set, use `[ -n \"$VAR\" ] && echo 'set' || echo 'not set'`. "
@@ -354,8 +368,8 @@ extension AIChatViewModel {
             )
             + Self.promptModule(BuiltinExtension.promptScheduledID, minimal: isMinimalMode,
                     "Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended, so in-app scheduled scripts may not run as expected. "
-            + "For follow-ups and recurring prompts that only need to fire while Minis stays open, run `minis-scheduled create …` via shell_execute (it is best effort and dies with the app process). "
-            + "For recurring tasks that must fire even after the app is killed, tell the user to set up an automation in Apple Shortcuts — that is the only guaranteed way to trigger periodic execution on iOS. "
+            + "For follow-ups and recurring prompts that only need to fire while Minis stays open, run `minis-scheduled create …` via shell_execute (it is saved across app restarts, but only runs while the app is running). "
+            + PlatformPrompt.shortcutsLine()
             + "(Waiting or polling WITHIN the current turn is different — that is what shell_execute `delay` chains are for, per the shell_execute notes above.)"
             )
 
