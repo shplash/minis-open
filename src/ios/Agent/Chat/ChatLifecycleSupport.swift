@@ -437,16 +437,90 @@ enum ConcurrencyLimits {
     static let shippingToolsPerTurn = 10
 
     #if DEBUG
-    static var sessionSlots: Int { LoadTestLimits.sessionSlots ?? shippingSessionSlots }
-    static var childJobsPerParent: Int { LoadTestLimits.childJobs ?? shippingChildJobsPerParent }
-    static var queuedDelegationsPerParent: Int { LoadTestLimits.queuedDelegations ?? shippingQueuedDelegationsPerParent }
-    static var toolsPerTurn: Int { LoadTestLimits.toolsPerTurn ?? shippingToolsPerTurn }
+    // Debug RPC overrides remain highest priority for explicit load tests.
+    // Normal settings work in both Debug and Release builds.
+    static var sessionSlots: Int { LoadTestLimits.sessionSlots ?? AgentConcurrencyPreferences.sessionSlots }
+    static var childJobsPerParent: Int { LoadTestLimits.childJobs ?? AgentConcurrencyPreferences.childJobsPerParent }
+    static var queuedDelegationsPerParent: Int { LoadTestLimits.queuedDelegations ?? AgentConcurrencyPreferences.queuedDelegationsPerParent }
+    static var toolsPerTurn: Int { LoadTestLimits.toolsPerTurn ?? AgentConcurrencyPreferences.toolsPerTurn }
     #else
-    static var sessionSlots: Int { shippingSessionSlots }
-    static var childJobsPerParent: Int { shippingChildJobsPerParent }
-    static var queuedDelegationsPerParent: Int { shippingQueuedDelegationsPerParent }
-    static var toolsPerTurn: Int { shippingToolsPerTurn }
+    static var sessionSlots: Int { AgentConcurrencyPreferences.sessionSlots }
+    static var childJobsPerParent: Int { AgentConcurrencyPreferences.childJobsPerParent }
+    static var queuedDelegationsPerParent: Int { AgentConcurrencyPreferences.queuedDelegationsPerParent }
+    static var toolsPerTurn: Int { AgentConcurrencyPreferences.toolsPerTurn }
     #endif
+}
+
+/// Persistent user-facing concurrency preferences. The shipping defaults remain
+/// unchanged until the user enables custom limits in Settings › Sub Agents.
+enum AgentConcurrencyPreferences {
+    static let enabledKey = "agent.concurrency.customLimits.enabled"
+    static let sessionSlotsKey = "agent.concurrency.parentChats"
+    static let childJobsPerParentKey = "agent.concurrency.subAgentsPerChat"
+    static let queuedDelegationsPerParentKey = "agent.concurrency.queuedDelegations"
+    static let toolsPerTurnKey = "agent.concurrency.toolsPerTurn"
+
+    /// The current shipping configuration allows 6 parents × 3 children.
+    /// Preserve that 18-child budget when redistributing capacity across chats.
+    static let totalChildJobsBudget = 18
+
+    static var isEnabled: Bool {
+        UserDefaults.standard.bool(forKey: enabledKey)
+    }
+
+    private static func storedInt(
+        forKey key: String,
+        fallback: Int,
+        range: ClosedRange<Int>
+    ) -> Int {
+        guard let stored = UserDefaults.standard.object(forKey: key) as? Int else {
+            return fallback
+        }
+        return min(max(stored, range.lowerBound), range.upperBound)
+    }
+
+    static var sessionSlots: Int {
+        guard isEnabled else { return ConcurrencyLimits.shippingSessionSlots }
+        return storedInt(
+            forKey: sessionSlotsKey,
+            fallback: ConcurrencyLimits.shippingSessionSlots,
+            range: 1...ConcurrencyLimits.shippingSessionSlots
+        )
+    }
+
+    /// Maximum subagents allowed for each parent at the selected parent-chat cap.
+    static func maximumChildJobsPerParent(forSessionSlots slots: Int) -> Int {
+        let safeSlots = min(max(slots, 1), ConcurrencyLimits.shippingSessionSlots)
+        return max(1, totalChildJobsBudget / safeSlots)
+    }
+
+    static var childJobsPerParent: Int {
+        guard isEnabled else { return ConcurrencyLimits.shippingChildJobsPerParent }
+        let maximum = maximumChildJobsPerParent(forSessionSlots: sessionSlots)
+        return storedInt(
+            forKey: childJobsPerParentKey,
+            fallback: ConcurrencyLimits.shippingChildJobsPerParent,
+            range: 1...maximum
+        )
+    }
+
+    static var queuedDelegationsPerParent: Int {
+        guard isEnabled else { return ConcurrencyLimits.shippingQueuedDelegationsPerParent }
+        return storedInt(
+            forKey: queuedDelegationsPerParentKey,
+            fallback: ConcurrencyLimits.shippingQueuedDelegationsPerParent,
+            range: 1...ConcurrencyLimits.shippingQueuedDelegationsPerParent
+        )
+    }
+
+    static var toolsPerTurn: Int {
+        guard isEnabled else { return ConcurrencyLimits.shippingToolsPerTurn }
+        return storedInt(
+            forKey: toolsPerTurnKey,
+            fallback: ConcurrencyLimits.shippingToolsPerTurn,
+            range: 1...ConcurrencyLimits.shippingToolsPerTurn
+        )
+    }
 }
 
 #if DEBUG
@@ -489,6 +563,11 @@ final class SessionConcurrencyManager: ObservableObject {
     @Published private(set) var runningSessions: Set<String> = []
     @Published private(set) var suspendedSessions: [String] = []
     private var waiters: [(id: String, continuation: CheckedContinuation<Void, Never>)] = []
+    /// Slots reserved for waiters whose continuations have been resumed but
+    /// which have not yet re-entered acquireSlot to become running sessions.
+    /// Counting these prevents a burst of releases/settings changes from
+    /// waking more waiters than the newly available capacity. 
+    private var reservedSessionSlots: Set<String> = []
 
     /// [T-limits-per-parent] The only way in. An `exempt` run (a sub agent)
     /// gets a lease that holds no slot and never waits; everyone else waits for
@@ -507,7 +586,7 @@ final class SessionConcurrencyManager: ObservableObject {
 
     /// Acquire a processing slot. Returns immediately if under limit, otherwise suspends until a slot opens.
     private func acquireSlot(sessionId: String) async throws {
-        if runningSessions.count < maxConcurrent {
+        if waiters.isEmpty && runningSessions.count + reservedSessionSlots.count < maxConcurrent {
             runningSessions.insert(sessionId)
             return
         }
@@ -517,15 +596,32 @@ final class SessionConcurrencyManager: ObservableObject {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             waiters.append((id: sessionId, continuation: continuation))
         }
-        // After resuming, check if the task was cancelled while waiting
-        try Task.checkCancellation()
+
+        // A resumed waiter owns a reservation before its continuation is
+        // resumed. If it was cancelled during that hand-off, return the slot.
+        do {
+            try Task.checkCancellation()
+        } catch {
+            reservedSessionSlots.remove(sessionId)
+            resumeWaitersIfPossible()
+            throw error
+        }
+        reservedSessionSlots.remove(sessionId)
         runningSessions.insert(sessionId)
+        resumeWaitersIfPossible()
     }
 
     /// Release a processing slot and resume the next waiting session (FIFO).
     private func releaseSlot(sessionId: String) {
         runningSessions.remove(sessionId)
-        resumeNextWaiter()
+        resumeWaitersIfPossible()
+    }
+
+    /// Apply a newly selected parent-chat limit to already queued conversations.
+    /// Raising the cap wakes as many FIFO waiters as there are free slots;
+    /// lowering it does not cancel active work, but prevents further admission.
+    func concurrencySettingsDidChange() {
+        resumeWaitersIfPossible()
     }
 
     /// Cancel a suspended session's wait so cancellation can propagate.
@@ -542,11 +638,14 @@ final class SessionConcurrencyManager: ObservableObject {
         suspendedSessions.contains(sessionId)
     }
 
-    private func resumeNextWaiter() {
-        guard !waiters.isEmpty else { return }
-        let next = waiters.removeFirst()
-        suspendedSessions.removeAll { $0 == next.id }
-        next.continuation.resume()
+    private func resumeWaitersIfPossible() {
+        while !waiters.isEmpty,
+              runningSessions.count + reservedSessionSlots.count < maxConcurrent {
+            let next = waiters.removeFirst()
+            suspendedSessions.removeAll { $0 == next.id }
+            reservedSessionSlots.insert(next.id)
+            next.continuation.resume()
+        }
     }
 }
 

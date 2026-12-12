@@ -15,11 +15,55 @@ struct HelperSettingsView: View {
     static let legacyEnabledKey = AgentToolSwitch.legacyHelpersKey
 
     @AppStorage(AgentToolSwitch.agents.key) private var agentsEnabled: Bool = AgentToolSwitch.agents.defaultValue
+    @AppStorage(AgentConcurrencyPreferences.enabledKey) private var customConcurrencyEnabled = false
+    @AppStorage(AgentConcurrencyPreferences.sessionSlotsKey) private var parentChatLimit = ConcurrencyLimits.shippingSessionSlots
+    @AppStorage(AgentConcurrencyPreferences.childJobsPerParentKey) private var childJobsPerChat = ConcurrencyLimits.shippingChildJobsPerParent
+    @AppStorage(AgentConcurrencyPreferences.queuedDelegationsPerParentKey) private var queuedDelegationsPerChat = ConcurrencyLimits.shippingQueuedDelegationsPerParent
+    @AppStorage(AgentConcurrencyPreferences.toolsPerTurnKey) private var toolsPerTurn = ConcurrencyLimits.shippingToolsPerTurn
     @ObservedObject private var store = SubAgentStore.shared
     @State private var editorTarget: SubAgentEditorTarget?
     @State private var editMode: EditMode = .inactive
 
     private var roster: [SubAgentDefinition] { store.subAgents }
+
+    private var maxChildrenPerChat: Int {
+        AgentConcurrencyPreferences.maximumChildJobsPerParent(forSessionSlots: parentChatLimit)
+    }
+
+    private var effectiveChildrenPerChat: Int {
+        min(max(childJobsPerChat, 1), maxChildrenPerChat)
+    }
+
+    private var parentChatLimitBinding: Binding<Double> {
+        Binding(
+            get: { Double(parentChatLimit) },
+            set: { value in
+                parentChatLimit = min(max(Int(value.rounded()), 1), ConcurrencyLimits.shippingSessionSlots)
+                childJobsPerChat = min(max(childJobsPerChat, 1), maxChildrenPerChat)
+            }
+        )
+    }
+
+    private var childJobsPerChatBinding: Binding<Double> {
+        Binding(
+            get: { Double(effectiveChildrenPerChat) },
+            set: { childJobsPerChat = min(max(Int($0.rounded()), 1), maxChildrenPerChat) }
+        )
+    }
+
+    private var queuedDelegationsBinding: Binding<Double> {
+        Binding(
+            get: { Double(queuedDelegationsPerChat) },
+            set: { queuedDelegationsPerChat = min(max(Int($0.rounded()), 1), ConcurrencyLimits.shippingQueuedDelegationsPerParent) }
+        )
+    }
+
+    private var toolsPerTurnBinding: Binding<Double> {
+        Binding(
+            get: { Double(toolsPerTurn) },
+            set: { toolsPerTurn = min(max(Int($0.rounded()), 1), ConcurrencyLimits.shippingToolsPerTurn) }
+        )
+    }
 
     var body: some View {
         Form {
@@ -42,6 +86,8 @@ struct HelperSettingsView: View {
             } footer: {
                 Text(AppLocalized("Delegate self-contained sub-tasks to a sub agent that works in its own hidden session and reports back. The same tool also lets the assistant check on or stop what it started. Several agents can run at once, so a large fan-out uses correspondingly more of your quota. On by default; when off, it is not offered to the model at all."))
             }
+
+            concurrencySection
 
             Section {
                 ForEach(roster) { def in
@@ -87,10 +133,109 @@ struct HelperSettingsView: View {
             .opacity(agentsEnabled ? 1 : 0.5)
         }
         .environment(\.editMode, $editMode)
+        .onChange(of: customConcurrencyEnabled) { _, _ in
+            SessionConcurrencyManager.shared.concurrencySettingsDidChange()
+        }
+        .onChange(of: parentChatLimit) { _, _ in
+            SessionConcurrencyManager.shared.concurrencySettingsDidChange()
+        }
         .navigationTitle(AppLocalized("Sub Agents"))
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $editorTarget) { target in
             SubAgentEditorView(existing: target.definition)
+        }
+    }
+
+    @ViewBuilder
+    private var concurrencySection: some View {
+        Section {
+            Toggle(isOn: $customConcurrencyEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(AppLocalized("Custom concurrency limits"))
+                    Text(AppLocalized("Override the built-in agent runtime limits"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if customConcurrencyEnabled {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(AppLocalized("Parent chats running at once"))
+                        Spacer()
+                        Text("\\(parentChatLimit)")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: parentChatLimitBinding, in: 1...Double(ConcurrencyLimits.shippingSessionSlots), step: 1)
+                    Text(AppLocalized("Limits how many conversations can run their main agent loop at the same time. Other agent runs wait in order."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 3)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(AppLocalized("Maximum subagents per chat"))
+                        Spacer()
+                        Text("\\(effectiveChildrenPerChat) / \\(maxChildrenPerChat)")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: childJobsPerChatBinding, in: 1...Double(maxChildrenPerChat), step: 1)
+                    Text(AppLocalized("The maximum is derived from an app-wide budget of 18 simultaneous subagents. Fewer parent chats allow more subagents in each chat."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 3)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(AppLocalized("Queued delegations per chat"))
+                        Spacer()
+                        Text("\\(queuedDelegationsPerChat)")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: queuedDelegationsBinding, in: 1...Double(ConcurrencyLimits.shippingQueuedDelegationsPerParent), step: 1)
+                }
+                .padding(.vertical, 3)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(AppLocalized("Parallel tools per turn"))
+                        Spacer()
+                        Text("\\(toolsPerTurn)")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: toolsPerTurnBinding, in: 1...Double(ConcurrencyLimits.shippingToolsPerTurn), step: 1)
+                }
+                .padding(.vertical, 3)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(AppLocalized("Potential simultaneous subagents"))
+                        Spacer()
+                        Text("\\(parentChatLimit * effectiveChildrenPerChat)")
+                            .monospacedDigit()
+                    }
+                    HStack {
+                        Text(AppLocalized("Potential total agent loops"))
+                        Spacer()
+                        Text("\\(parentChatLimit * (effectiveChildrenPerChat + 1))")
+                            .monospacedDigit()
+                    }
+                }
+                .font(.footnote.weight(.medium))
+                .padding(.top, 3)
+            }
+        } header: {
+            Text(AppLocalized("Concurrency"))
+        } footer: {
+            Text(customConcurrencyEnabled
+                 ? AppLocalized("The app-wide child-job budget stays capped at 18. Lowering a limit does not stop work already running; it only limits new starts. Higher fan-out increases memory, shell and provider/API load.")
+                 : AppLocalized("Off uses the shipping defaults: 6 parent chats, 3 subagents per chat, 10 queued delegations and 10 parallel tools."))
         }
     }
 
