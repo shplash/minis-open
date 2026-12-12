@@ -1778,7 +1778,10 @@ private final class EagerStreamingURLProtocol: URLProtocol, URLSessionDataDelega
     private lazy var wire = StreamWireTrace(kind: "apikey",
                                             rawTag: request.value(forHTTPHeaderField: NetworkSessionFactory.tagHeader) ?? "default")
 
-    private lazy var innerSession: URLSession = makeInnerProtocolSession(delegate: self)
+    private lazy var innerSession: URLSession = makeInnerProtocolSession(
+        delegate: self,
+        tag: request.value(forHTTPHeaderField: NetworkSessionFactory.tagHeader) ?? "default"
+    )
     private var innerTask: URLSessionDataTask?
     /// Stop-guard for the async extension-interception hop (see
     /// `startInnerUploadTask`).
@@ -1986,7 +1989,10 @@ private final class DualAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
     /// [FIX-261018-12] Records a refusal's stop_details for this stream.
     private var refusalSniffer = AnthropicRefusalSniffer()
 
-    private lazy var innerSession: URLSession = makeInnerProtocolSession(delegate: self)
+    private lazy var innerSession: URLSession = makeInnerProtocolSession(
+        delegate: self,
+        tag: request.value(forHTTPHeaderField: NetworkSessionFactory.tagHeader) ?? "default"
+    )
     private var innerTask: URLSessionDataTask?
     /// Stop-guard for the async extension-interception hop (see
     /// `startInnerUploadTask`).
