@@ -408,10 +408,8 @@ extension AIChatViewModel {
             + "Stop investigating now and spend what is left on finishing: if the task asked you to write a file or produce an artifact, do it in the next round, then write your final answer. "
             + "Remember the final message must contain the complete deliverable itself, not a pointer to it."
     }
-    static let helperMaxPerAssistantTurn = 3
     /// [T-sub-agents-queue] Marker put into a queued delegation's args so the
     /// re-entry knows the per-turn allowance has already been served.
-    static let queuedReentryKey = "__from_queue"
 
     /// [T-subagent-steer-continues-loop] Restarts an idle child's loop so the
     /// pending steer is delivered. Deliberately says nothing itself: the loop
@@ -466,28 +464,10 @@ extension AIChatViewModel {
         guard remoteDeviceId == nil, let parentSid = sessionId else {
             return reject("no_parent_session", "This session cannot spawn helpers.")
         }
-        // [T-sub-agents-queue] Position of this call among the delegations of
-        // THIS assistant message. The dispatcher runs them concurrently, so
-        // this is the only stable place to count. Past the per-turn allowance
-        // the call is QUEUED, not refused: the queue exists precisely so extra
-        // delegations start as slots free, and refusing them here made a model
-        // that fanned out five tasks in one turn see two of them come back
-        // "rejected" while three ran — the case the queue was built for.
-        // A delegation coming back from the queue has already served the
-        // per-turn allowance — it waited for a slot, which is what the
-        // allowance exists to enforce. Re-applying the positional test would
-        // send it straight back to the queue it just left.
-        let fromQueue = (args[Self.queuedReentryKey] as? Bool) == true
-        var overTurnAllowance = false
-        if !fromQueue, msgIdx < messages.count {
-            let delegateBlocks = messages[msgIdx].blocks.enumerated().filter {
-                if case .delegateTool = $0.element.kind { return true }
-                return false
-            }
-            if let myPos = delegateBlocks.firstIndex(where: { $0.offset == blockIdx }) {
-                overTurnAllowance = myPos >= Self.helperMaxPerAssistantTurn
-            }
-        }
+        // The configured per-chat and app-wide admission limits are the
+        // concurrency controls. Do not impose a second per-assistant-message
+        // cap here: it silently serialized fan-out at three even when the user
+        // had configured up to 18 child slots and those slots were free.
         let registry = AgentJobRegistry.shared
         // [T-sub-agents-queue] All slots busy: queue instead of rejecting, and
         // return at once. Suspending here would hold the whole assistant turn
@@ -500,7 +480,7 @@ extension AIChatViewModel {
         // count. A start coming back from the queue already holds a
         // reservation under this tool_use id, so it is not counted against
         // itself.
-        if overTurnAllowance || !registry.canStartChildJob(parent: parentSid, excludingReservation: toolUseId) {
+        if !registry.canStartChildJob(parent: parentSid, excludingReservation: toolUseId) {
             let queued = registry.enqueueDelegation(
                 .init(parentSessionId: parentSid, args: args, toolUseId: toolUseId))
             guard queued else {
@@ -510,9 +490,7 @@ extension AIChatViewModel {
             let json = Self.jsonString([
                 "ok": true, "status": "queued",
                 "queued_behind": registry.runningChildJobCount(parent: parentSid) + registry.queuedCount(parent: parentSid) - 1,
-                "detail": overTurnAllowance
-                    ? "More than \(Self.helperMaxPerAssistantTurn) delegations in one turn. This task is QUEUED and will start automatically as slots free; its result arrives as a new message like any other. Do not re-delegate it."
-                    : "All \(AgentJobRegistry.maxChildJobsPerParent) sub agent slots of this conversation are busy. This task is QUEUED and will start automatically when one frees; its result arrives as a new message like any other. Do not re-delegate it.",
+                "detail": "All \(AgentJobRegistry.maxChildJobsPerParent) sub agent slots of this conversation are busy. This task is QUEUED and will start automatically when one frees; its result arrives as a new message like any other. Do not re-delegate it.",
             ])
             writeParentBlock(msgIdx: msgIdx, blockIdx: blockIdx, content: json)
             logger.info("[subagent_task] QUEUED tool=\(toolUseId.prefix(12)) behind \(registry.runningChildJobCount(parent: parentSid)) running in \(parentSid.prefix(8))")
@@ -1822,13 +1800,6 @@ extension AIChatViewModel {
             logger.warning("[subagent_task] queued start abandoned — block \(toolUseId.prefix(12)) is gone")
             return false
         }
-        // Mark this as a re-entry from the queue. Without it the per-turn
-        // allowance check below re-queues the delegation forever: it is
-        // positional (the Nth delegate block of the turn), and the block's
-        // position never changes, so a task queued for being 4th of 5 is
-        // still 4th of 5 every time a slot frees.
-        var args = args
-        args[Self.queuedReentryKey] = true
         let r = await executeDelegateTask(args: args, toolUseId: toolUseId,
                                           msgIdx: msgIdx, blockIdx: blockIdx)
         return r.success

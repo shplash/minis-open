@@ -1,6 +1,6 @@
 #!/usr/bin/env swift
 // [T-limits-per-parent] Concurrency caps: 6 main-agent session slots, up to 6
-// distinct parent chats allowed to use subagents, 3 subagents PER PARENT,
+// distinct parent chats allowed to use subagents, configurable children per parent,
 // 10 queued delegations per parent, and a view model cache that cannot thrash.
 //
 //   [1] The shipping code, compiled (Mac Catalyst, so UIKit links) and driven:
@@ -499,6 +499,7 @@ check("main cap follows the DEBUG session-slot override (stays above it)", r["v.
 print("\n4. Wiring")
 let send = source("Agent/Chat/AIChatViewModel+Send.swift")
 let rerun = source("Agent/Chat/AIChatViewModel+Rerun.swift")
+let helperRunner = source("Agent/Jobs/HelperRunner.swift")
 let gates = send.components(separatedBy: "guard let slotLease = await self.acquireSessionSlot(").count - 1
     + rerun.components(separatedBy: "guard let slotLease = await self.acquireSessionSlot(").count - 1
 let releases = send.components(separatedBy: "defer { SessionConcurrencyManager.shared.release(slotLease) }").count - 1
@@ -530,6 +531,11 @@ check("child capacity enforces both the per-parent limit and the app-wide config
       && !allSwift.contains("maxQueuedDelegations ")
       && !allSwift.contains("LoadTestLimits.sessionSlots ?? 5")
       && !allSwift.contains("Only 3 run at once"))
+check("one assistant message can fan out to every configured free child slot",
+      !helperRunner.contains("helperMaxPerAssistantTurn")
+      && !helperRunner.contains("overTurnAllowance")
+      && !helperRunner.contains("queuedReentryKey")
+      && helperRunner.contains("if !registry.canStartChildJob(parent: parentSid, excludingReservation: toolUseId)"))
 check("parent-chat allowance caps distinct active subagent parents and counts in-flight reservations",
       registrySrc.contains("activeChildParentSessionIds")
       && registrySrc.contains("activeParents.count < ConcurrencyLimits.subAgentParentChats")

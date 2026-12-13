@@ -42,6 +42,9 @@ jobs:
           go-version-file: deps/rclone-mobile/go.mod
           cache: false
 
+      - name: Run iOS concurrency regression harness
+        run: swift src/ios/MinisTests/Standalone/SessionLimitsPerParentTests.swift
+
       - name: Install native dependency build tools
         run: |
           brew install ninja llvm lld libarchive pkg-config meson ripgrep
