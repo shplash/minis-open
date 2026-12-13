@@ -966,26 +966,32 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
             // URL/headers/body of outgoing model requests. Fast path inside
             // the helper is synchronous; the flag check is lock-free.
             if ExtensionRegistry.shared.hasAnyRequestInterceptors {
-                startInnerUploadTask(
-                    innerSession: self.innerSession,
-                    request: mutable,
-                    body: capturedBody,
-                    stateLock: self.stateLock,
-                    isStopped: { self.isStopped },
-                    assignTask: { self.innerTask = $0 }
-                )
+                // The pooled transport owns the real session/task now. Run
+                // extension interception before handing the rewritten request
+                // to that transport; do not reach for the removed per-protocol
+                // innerSession/innerTask fields from the pre-pool implementation.
+                let snapshot = mutable as URLRequest
+                Task {
+                    var prepared = snapshot
+                    prepared.httpBody = capturedBody
+                    let intercepted = await ExtensionRegistry.shared.applyProviderRequestInterceptors(
+                        to: prepared,
+                        provider: "anthropic",
+                        model: extensionInterceptModelHint(from: capturedBody)
+                    )
+                    let finalBody = intercepted.httpBody ?? Data()
+                    var finalRequest = intercepted
+                    finalRequest.httpBody = nil
+                    #if DEBUG
+                    AgentRequestTrace.shared.step("urlprotocol.sendUploadTask", detail: "bodyBytes=\\(finalBody.count) intercepted=1")
+                    #endif
+                    self.transport.start(finalRequest, body: finalBody, handler: self)
+                }
                 return
             }
 
-            // Atomically check isStopped and create the upload task under the same lock.
-            // stopLoading() can fire on another thread between the token callback and here,
-            // invalidating innerSession. Creating a task on an invalidated session is a fatal NSException.
-            self.stateLock.lock()
-            let stoppedBeforeSend = self.isStopped
-            self.stateLock.unlock()
-            guard !stoppedBeforeSend else { return }
             #if DEBUG
-            AgentRequestTrace.shared.step("urlprotocol.sendUploadTask", detail: "bodyBytes=\(capturedBody.count)")
+            AgentRequestTrace.shared.step("urlprotocol.sendUploadTask", detail: "bodyBytes=\\(capturedBody.count) intercepted=0")
             #endif
             self.transport.start(mutable as URLRequest, body: capturedBody, handler: self)
         }
