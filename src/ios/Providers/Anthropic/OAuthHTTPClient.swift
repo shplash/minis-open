@@ -983,7 +983,7 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
                     var finalRequest = intercepted
                     finalRequest.httpBody = nil
                     #if DEBUG
-                    AgentRequestTrace.shared.step("urlprotocol.sendUploadTask", detail: "bodyBytes=\\(finalBody.count) intercepted=1")
+                    AgentRequestTrace.shared.step("urlprotocol.sendUploadTask", detail: "bodyBytes=\(finalBody.count) intercepted=1")
                     #endif
                     self.transport.start(finalRequest, body: finalBody, handler: self)
                 }
@@ -991,7 +991,7 @@ private final class OAuthURLProtocol: URLProtocol, URLSessionDataDelegate {
             }
 
             #if DEBUG
-            AgentRequestTrace.shared.step("urlprotocol.sendUploadTask", detail: "bodyBytes=\\(capturedBody.count) intercepted=0")
+            AgentRequestTrace.shared.step("urlprotocol.sendUploadTask", detail: "bodyBytes=\(capturedBody.count) intercepted=0")
             #endif
             self.transport.start(mutable as URLRequest, body: capturedBody, handler: self)
         }
